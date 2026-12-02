@@ -10,6 +10,7 @@ import {
   ensureHostV2Service,
   classifyBackendFailure,
   providerCooldownSeconds,
+  invocationProviderError,
   quotaResetDelaySeconds,
   classifySignalDeath,
   describeBackendDeath,
@@ -65,6 +66,7 @@ import {
 } from './model-failover.js';
 import { configuredModels } from './model-config.js';
 import { recordSharedModelCooldown, sharedModelCooldowns, withSharedModelCooldowns } from './model-cooldowns.js';
+import { isUpstreamModelUnavailable, isAmbiguousProviderAuth } from './provider-errors.js';
 import { recordUnrecognizedBackendFailure, sharedUnreliableModels } from './model-health.js';
 import { SessionCheckpointReader } from './session-checkpoint.js';
 import {
@@ -1301,7 +1303,11 @@ async function runInvocation(
       const attestedSeconds = failoverReason === 'quota_exhausted' || failoverReason === 'rate_limited'
         ? providerCooldownSeconds(logFile, invocationLogStart) : null;
       const silentStall = stalled && livenessClassification === null;
-      const cooldownSeconds = failoverReason === 'quota_exhausted'
+      const providerEvent = invocationProviderError(logFile, invocationLogStart);
+      const routedOutage = failoverReason === 'model_unavailable' && isUpstreamModelUnavailable(providerEvent);
+      const oauthOutage = failoverReason === 'provider_authentication_failed' && isAmbiguousProviderAuth(providerEvent);
+      const cooldownSeconds = routedOutage || oauthOutage ? MODEL_COOLDOWN_SECONDS
+        : failoverReason === 'quota_exhausted'
         ? attestedSeconds ?? quotaResetDelaySeconds(logFile, invocationLogStart, failedAt) ?? MODEL_COOLDOWN_SECONDS
         : failoverReason === 'rate_limited' && attestedSeconds !== null
           ? Math.max(attestedSeconds, RATE_LIMIT_BACKOFF_SECONDS)
@@ -1311,9 +1317,21 @@ async function runInvocation(
               ? randomInt(0, 30) : 0);
       // A quota or rate limit belongs to the account. Tell the rest of the
       // host, so other agents do not each spend a request rediscovering it.
-      if (failoverReason === 'quota_exhausted' || (failoverReason === 'rate_limited' && attestedSeconds !== null)) {
+      if (failoverReason === 'quota_exhausted' || (failoverReason === 'rate_limited' && attestedSeconds !== null)
+          || routedOutage || oauthOutage) {
         try {
-          recordSharedModelCooldown(agentId, activeModel, failoverReason, failedAt + cooldownSeconds, options, failedAt);
+          if (oauthOutage) {
+            const provider = activeModel.split('/')[0];
+            for (const entry of configuredModels({ ...process.env, ...options.env })) {
+              if (entry.model.split('/')[0] === provider) {
+                recordSharedModelCooldown(agentId, entry.model, 'provider_authentication_failed',
+                  failedAt + cooldownSeconds, options, failedAt);
+              }
+            }
+          } else if (failoverReason === 'quota_exhausted' || failoverReason === 'rate_limited'
+              || failoverReason === 'model_unavailable') {
+            recordSharedModelCooldown(agentId, activeModel, failoverReason, failedAt + cooldownSeconds, options, failedAt);
+          }
         } catch (error) {
           // Advisory, like shared model health: the per-agent cooldown below stands.
           console.error('Antonina could not persist a shared model cooldown:', error);
@@ -1326,7 +1344,7 @@ async function runInvocation(
         if (failoverReason === 'provider_authentication_failed'
             || failoverReason === 'provider_billing_required') {
           excludeAgentProvider(current, activeModel,
-            configuredModels({ ...process.env, ...options.env }), failoverReason, failedAt);
+            configuredModels({ ...process.env, ...options.env }), failoverReason, failedAt, cooldownSeconds);
         } else {
           coolDownAgentModel(current, activeModel, failoverReason, failedAt, cooldownSeconds);
         }

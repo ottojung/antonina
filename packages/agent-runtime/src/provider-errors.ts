@@ -35,6 +35,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A routed model can be temporarily unavailable upstream, unlike a missing route. */
+export function isUpstreamModelUnavailable(error: unknown): boolean {
+  return isRecord(error) && error.type === 'provider.invalid-request'
+    && (error.status === 400 || error.status === undefined)
+    && typeof error.message === 'string'
+    && /^Upstream request failed: Model is unavailable\.?$/i.test(error.message.trim());
+}
+
+/** An OAuth integration returned its typed auth failure without a definite HTTP 401.
+ * Treat it as an outage with a bounded cooldown rather than a permanent ban. */
+export function isAmbiguousProviderAuth(error: unknown): boolean {
+  return isRecord(error) && error.type === 'provider.auth'
+    && error.status !== 401 && error.status !== 402;
+}
+
 /** Classify one OpenCode V2 typed provider error object, or null when it is not one. */
 export function typedProviderFailure(error: unknown): TypedProviderFailure | null {
   if (!isRecord(error) || typeof error.type !== 'string' || !error.type.startsWith('provider.')) return null;
@@ -42,6 +57,9 @@ export function typedProviderFailure(error: unknown): TypedProviderFailure | nul
   const message = typeof error.message === 'string' ? error.message : '';
   const status = error.status;
   if (type === 'provider.no-route') return 'model_unavailable';
+  // The gateway emits this explicit upstream rejection as HTTP 400 rather
+  // than no-route. A generic 400 remains ambiguous.
+  if (isUpstreamModelUnavailable(error)) return 'model_unavailable';
   if (status === 401) return 'backend_authentication_failed';
   if (status === 402) return 'backend_billing_required';
   // A usage limit is quota whichever typed envelope carries it: OpenCode Go
@@ -51,6 +69,9 @@ export function typedProviderFailure(error: unknown): TypedProviderFailure | nul
     return 'model_quota_exhausted';
   }
   if (type === 'provider.rate-limit' || status === 429) return 'upstream_rate_limited';
+  // V2's OAuth integration sometimes omits status entirely. Its typed auth
+  // envelope is stronger evidence than the numeric code in the prose.
+  if (type === 'provider.auth') return 'backend_authentication_failed';
   if (type === 'provider.internal' || type === 'provider.transport' || type === 'provider.invalid-output'
     || (typeof status === 'number' && Number.isInteger(status) && status >= 500 && status < 600)) {
     return 'transient_backend_server_error';

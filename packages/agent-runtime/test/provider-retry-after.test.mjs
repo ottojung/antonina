@@ -15,6 +15,7 @@ import { coolDownAgentModel, PERMANENT_EXCLUSION_UNTIL } from '../dist/packages/
 import { procStartTicks, readProcStat } from '../dist/packages/agent-runtime/src/process.js';
 import {
   MAX_PROVIDER_COOLDOWN_SECONDS, lastProviderErrorEvent, providerRetryAfterSeconds, typedProviderFailure,
+  isUpstreamModelUnavailable, isAmbiguousProviderAuth,
 } from '../dist/packages/agent-runtime/src/provider-errors.js';
 import { runManagedRunner } from '../dist/packages/agent-runtime/src/runner.js';
 import { createAgentDirectory, readMeta, writeMeta } from '../dist/packages/agent-runtime/src/store.js';
@@ -48,6 +49,39 @@ test('OpenCode V2 typed provider errors are classified, not left unrecognized', 
   for (const error of [RATE_LIMIT, GO_QUOTA, FREE_LIMIT, OAUTH_LIMIT]) {
     assert.equal(recoverableOpenCodeError({ type: 'error', sessionID: 'ses_x', error }), typedProviderFailure(error));
   }
+});
+
+test('observed gateway 400 and typed OAuth error do not enter the transient lottery', () => {
+  const model = { type: 'provider.invalid-request', status: 400,
+    message: 'Upstream request failed: Model is unavailable.' };
+  const auth = { type: 'provider.auth', message: 'Request failed: 400' };
+  assert.equal(typedProviderFailure(model), 'model_unavailable');
+  assert.equal(isUpstreamModelUnavailable(model), true);
+  assert.equal(typedProviderFailure(auth), 'backend_authentication_failed');
+  assert.equal(typedProviderFailure({ ...auth, status: 429 }), 'upstream_rate_limited');
+  assert.equal(isAmbiguousProviderAuth(auth), true);
+  assert.equal(isAmbiguousProviderAuth({ type: 'provider.auth', status: 401 }), false);
+  assert.equal(isUpstreamModelUnavailable({type: 'provider.no-route'}), false);
+  assert.equal(typedProviderFailure({ type: 'provider.invalid-request', status: 400, message: 'bad schema' }), null);
+  for (const error of [model, auth]) {
+    assert.equal(recoverableOpenCodeError({type: 'error', sessionID: 'ses_x', error}), typedProviderFailure(error));
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'antonina-provider-outage-'));
+  try {
+    const log = join(dir, 'output.log');
+    for (const error of [model, auth]) {
+      writeFileSync(log, JSON.stringify({type: 'error', sessionID: 'ses_x', error}) + '\n');
+      assert.equal(classifyBackendFailure(log, 0, 1, true)?.classification, typedProviderFailure(error));
+    }
+    const opts = {env: {XDG_STATE_HOME: dir}};
+    const now = Date.now()/1000;
+    recordSharedModelCooldown('agent-a', LUNA, 'model_unavailable', now+21600, opts, now);
+    recordSharedModelCooldown('agent-b', BEAM, 'provider_authentication_failed', now+21600, opts, now);
+    const shared = sharedModelCooldowns(opts, now);
+    assert.equal(shared.length, 2);
+    assert.equal(modelAvailability({}, PREFS, shared, now).available, false);
+    assert.equal(modelAvailability({}, PREFS, sharedModelCooldowns(opts, now+21601), now+21601).available, true);
+  } finally { rmSync(dir, {recursive: true, force: true}); }
 });
 
 test('the provider-stated wait is honoured, bounded and never invented', () => {
@@ -162,12 +196,12 @@ test('availability: soft penalties stay eligible, hard exclusions on every model
   assert.equal(adoptSharedModelCooldowns(own, shared, now), false, 'a longer own exclusion is kept');
 });
 
-async function runFixture(t, name, lunaBehaviour, runnerOptions = {}) {
+async function runFixture(t, name, lunaBehaviour, runnerOptions = {}, preferences = PREFS) {
   const root = mkdtempSync(join(tmpdir(), 'antonina-retry-after-e2e-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const config = join(root, 'config', 'antonina');
   mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, 'config.json'), JSON.stringify({ models: PREFS }));
+  writeFileSync(join(config, 'config.json'), JSON.stringify({ models: preferences }));
   const bin = join(root, 'opencode');
   const calls = join(root, 'calls.log');
   writeFileSync(bin, [
@@ -239,6 +273,28 @@ test('a rate limit with retry-after excludes the model for that long, host-wide'
   assert.deepEqual(fixture.calls(), [LUNA, BEAM, BEAM]);
   assert.equal((second.model_failover?.cooldowns ?? []).length, 0, 'the shared cooldown is consulted, not copied into the record');
 });
+
+for (const [name, error, reason, alternate] of [
+  ['routed-outage', { type: 'provider.invalid-request', status: 400, message: 'Upstream request failed: Model is unavailable.' }, 'model_unavailable', BEAM],
+  ['oauth-outage', { type: 'provider.auth', message: 'Request failed: 400' }, 'provider_authentication_failed', 'other.test/beam'],
+]) {
+  test(name + ' excludes the failing route fleet-wide for six hours and actually fails over', { timeout: 120000 }, async (t) => {
+    const event = JSON.stringify({type: 'error', sessionID: 'ses_fixed', error});
+    const fixture = await runFixture(t, name, `  printf '%s\\n' '${event}'\n  exit 1`, {},
+      [{model: LUNA, comment: 'fixture'}, {model: alternate, comment: 'fixture'}]);
+    const before = Date.now()/1000;
+    const first = await fixture.launch(name + '-one');
+    assert.equal(first.state, 'clearexit', JSON.stringify({state:first.state,error:first.error}));
+    assert.deepEqual(fixture.calls(), [LUNA, alternate]);
+    const cooldown = first.model_failover.cooldowns.find(entry => entry.model === LUNA);
+    assert.equal(cooldown.reason, reason);
+    assert.ok(cooldown.until >= before + 21600 && cooldown.until < before + 21700);
+    assert.deepEqual(sharedModelCooldowns(fixture.options).map(entry => [entry.model,entry.reason]), [[LUNA,reason]]);
+    const second = await fixture.launch(name + '-two');
+    assert.equal(second.state, 'clearexit');
+    assert.deepEqual(fixture.calls(), [LUNA, alternate, alternate]);
+  });
+}
 
 test('a backend that keeps re-issuing one silent request is interrupted and failed over', { timeout: 120000 }, async (t) => {
   const reissue = 'setInterval(() => console.log(JSON.stringify({type:"step_start",sessionID:"ses_fixed",'

@@ -19,16 +19,14 @@ import { stateRoot, type StatePathsOptions } from './store.js';
  * answer the question "is there any model left to run on?" before a prompt
  * was accepted.
  *
- * Only quota and rate-limit observations are shared, and only for as long as
- * the provider said (see `providerRetryAfterSeconds`). Authentication,
- * billing and unsupported-model exclusions stay per-agent, as documented in
- * model-failover.ts, and a silent stall is never shared: it is not a
- * statement by the provider.
+ * Share quota, attested rate limits, explicit upstream model outages, and
+ * bounded ambiguous typed OAuth outages. Definite credential/billing failures
+ * and missing routes stay per-agent. Silent stalls are never shared.
  *
  * One small file per model, replaced atomically. To lift a cooldown early
  * (for example after buying more quota), delete the file.
  */
-export type SharedCooldownReason = 'quota_exhausted' | 'rate_limited';
+export type SharedCooldownReason = 'quota_exhausted' | 'rate_limited' | 'model_unavailable' | 'provider_authentication_failed';
 
 const MODEL_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const AGENT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -46,7 +44,8 @@ function validShared(value: unknown, now: number): value is ModelCooldown {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   return typeof record.model === 'string' && MODEL_ID.test(record.model)
-    && (record.reason === 'quota_exhausted' || record.reason === 'rate_limited')
+    && (record.reason === 'quota_exhausted' || record.reason === 'rate_limited'
+      || record.reason === 'model_unavailable' || record.reason === 'provider_authentication_failed')
     && typeof record.until === 'number' && Number.isFinite(record.until)
     && record.until > now
     // A cooldown further out than the longest one this runtime ever writes

@@ -853,7 +853,7 @@ export function quotaResetDelaySeconds(
  * top-level error event of this invocation's log window. Null when it gave no
  * hint; the caller then keeps its default cooldown.
  */
-export function providerCooldownSeconds(path: string, start: number): number | null {
+export function invocationProviderError(path: string, start: number): Record<string, unknown> | null {
   if (!Number.isSafeInteger(start) || start < 0) return null;
   let text: string;
   try {
@@ -863,7 +863,11 @@ export function providerCooldownSeconds(path: string, start: number): number | n
   } catch {
     return null;
   }
-  return providerRetryAfterSeconds(lastProviderErrorEvent(text));
+  return lastProviderErrorEvent(text);
+}
+
+export function providerCooldownSeconds(path: string, start: number): number | null {
+  return providerRetryAfterSeconds(invocationProviderError(path, start));
 }
 
 export function classifyBackendFailure(

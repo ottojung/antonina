@@ -173,11 +173,12 @@ export function excludeAgentProvider(
   preferences: readonly ModelPreference[],
   reason: 'provider_authentication_failed' | 'provider_billing_required',
   now: number = Date.now() / 1000,
+  seconds: number = modelCooldownSeconds(reason),
 ): void {
   const provider = failedModel.split('/')[0];
   for (const entry of preferences) {
     if (entry.model.split('/')[0] === provider) {
-      coolDownAgentModel(meta, entry.model, reason, now);
+      coolDownAgentModel(meta, entry.model, reason, now, seconds);
     }
   }
 }

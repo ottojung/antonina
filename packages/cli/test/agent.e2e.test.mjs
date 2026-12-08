@@ -132,6 +132,12 @@ case "$1" in
     if [ -n "$ANTONINA_TEST_CALLS" ]; then
       printf '%s\n' "$*" >>"$ANTONINA_TEST_CALLS"
     fi
+    # Opt-in capture of the prompt the runtime pipes over stdin. Only the
+    # prompt-file/stdin tests set this: every other invocation leaves stdin
+    # inherited, where an unconditional cat could block or steal a terminal.
+    if [ -n "$ANTONINA_TEST_STDIN" ]; then
+      cat >"$ANTONINA_TEST_STDIN"
+    fi
     last=""
     for arg in "$@"; do last="$arg"; done
     if [ "$last" = "slow-with-session" ]; then
@@ -335,6 +341,44 @@ test('built CLI runs a fresh prompt then continues the discovered OpenCode sessi
   assert.match(log, /FAKE:again/);
   assertFixtureInvoked(handle, 'hello');
   assertFixtureInvoked(handle, 'again');
+});
+
+test('built CLI dispatches an oversized multi-byte --prompt-file prompt through stdin', async (t) => {
+  const handle = fixture(t);
+  const { root, work, env } = handle;
+  const agentId = newAgent(env, ['--cwd', work]);
+  // One string well past Linux's per-argument MAX_ARG_STRLEN (~131072 bytes),
+  // with multi-byte characters so a byte/character mix-up cannot pass.
+  const marker = 'ARGV-LIMIT-MARKER';
+  const prompt = `${marker} Ω frontier line\n`.repeat(9_000);
+  assert.ok(Buffer.byteLength(prompt) > 250 * 1024, `only ${Buffer.byteLength(prompt)} bytes`);
+  const promptPath = join(root, 'oversized.prompt');
+  writeFileSync(promptPath, prompt, { mode: 0o600 });
+  const stdinPath = join(root, 'backend-stdin.txt');
+
+  const started = run(
+    ['agent', 'run', '--id', agentId, '--detach', '--prompt-file', promptPath],
+    { ...env, ANTONINA_TEST_STDIN: stdinPath },
+  );
+  assert.equal(started.status, 0, started.stderr);
+  const done = await waitFor(
+    root,
+    agentId,
+    (meta) => meta.state === 'clearexit' && meta.active_runner === false,
+    20_000,
+  );
+  assert.equal(done.prompt_count, 1);
+
+  const captured = readFileSync(stdinPath);
+  assert.equal(captured.length, Buffer.byteLength(prompt), 'backend stdin byte length differs');
+  assert.ok(captured.equals(Buffer.from(prompt, 'utf8')), 'backend stdin is not the exact prompt');
+  // The prompt itself must never appear in the backend argv recorded by the
+  // fixture; only the private file path may cross that boundary, and even the
+  // path is consumed by the CLI before the backend is spawned.
+  assert.ok(
+    !fixtureInvocations(env).join('\n').includes(marker),
+    'prompt content reached backend argv',
+  );
 });
 
 test('hard steer interrupts the running process group and drains redirect FIFO', async (t) => {

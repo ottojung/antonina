@@ -29,6 +29,8 @@ for part of the canonical model ID.
 
 Coverage: `packages/cli/test/agent-prompt-file.test.mjs`,
 `packages/cli/test/scheduler-prompt-file.integration.test.mjs` (240 KiB model
-comment + 120 open issues, E2BIG control, private file deletion), and
+comment + 120 open issues, E2BIG control, private file deletion),
+`packages/cli/test/agent.e2e.test.mjs` (a >250 KiB multi-byte `--prompt-file`
+prompt reaches the backend through stdin, never argv), and
 `packages/agent-runtime/test/prompt-file-transport.test.mjs` (270 KiB from
 metadata to backend stdin with no argv/env leak).

@@ -664,6 +664,11 @@ export class BoardApi {
   /** Fast materialized reads are addressed by the same one board key. */
   private async fastReadCredential(): Promise<BoardCredential> {
     if (this.credential === null) {
+      // Same reasoning as readStored: without a credential there is no address
+      // secret, and without a configured program ID no route to probe with.
+      if (this.grantProgramId === null) {
+        throw new BoardTrustRequiredError('Antonina board credential is required');
+      }
       if (!await this.store.signedBoardExists()) throw new BoardMissingError();
       throw new BoardTrustRequiredError('Antonina board exists; this client has no board credential');
     }
@@ -701,6 +706,14 @@ export class BoardApi {
    */
   private async readStored(_anchor: BoardTrustAnchor | null = this.anchor): Promise<StoredSignedBoard> {
     if (this.credential === null) {
+      // Without a credential there is no address secret, and without a
+      // configured program ID there is no route to ask whether a board exists.
+      // The honest answer is the credential screen, not a fabricated "missing"
+      // or a transport error: both would misreport a board this client cannot
+      // address.
+      if (this.grantProgramId === null) {
+        throw new BoardTrustRequiredError('Antonina board credential is required');
+      }
       if (await this.store.signedBoardExists()) {
         throw new BoardTrustRequiredError('Antonina board exists; this client has no board credential');
       }

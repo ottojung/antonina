@@ -307,6 +307,17 @@ test('reading reports a missing board as null and never creates one', async () =
   assert.equal(server.signed, null);
 });
 
+test('without a credential or grant routing the client asks for a credential, not transport', async () => {
+  const server = fakeSkrynia();
+  // No credential and no program ID: there is nothing to address a probe with,
+  // so the answer must be the credential screen rather than a transport error
+  // or a fabricated "board missing".
+  const bare = new BoardApi({ fetch: server.fetch.bind(server) });
+  await assert.rejects(() => bare.loadBoard(), BoardTrustRequiredError);
+  await assert.rejects(() => bare.loadOverview(), BoardTrustRequiredError);
+  assert.equal(server.requests.length, 0, 'no unaddressable request is sent');
+});
+
 test('an existing board is unreadable until its board credential is configured', async () => {
   const server = fakeSkrynia();
   const writer = api(server);

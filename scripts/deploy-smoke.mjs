@@ -121,8 +121,8 @@ export const BOARD_CREDENTIAL_STORAGE_KEY = 'antonina:board-v2:credential';
  * rather than turning a healthy release into a false alarm at deploy time.
  */
 export const BOARD_CREDENTIAL_KEYS = [
-  'boardId', 'keyId', 'privateKey', 'publicKey',
-  'rootKeyId', 'rootPublicKey', 'schemaVersion', 'storageCapability',
+  'addressSecret', 'boardId', 'grantToken', 'keyId', 'privateKey', 'programId',
+  'publicKey', 'rootKeyId', 'rootPublicKey', 'schemaVersion',
 ];
 
 /**

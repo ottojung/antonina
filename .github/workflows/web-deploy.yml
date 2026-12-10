@@ -1,4 +1,4 @@
-name: Deploy web
+name: Qualify web build
 
 on:
   push:
@@ -11,8 +11,8 @@ on:
     # into an uncovered one.
     #
     # `scripts/**` is scripts/build-identity.mjs, which writes the version.json
-    # and the index.html meta tag that ship in the deployed bundle, so editing it
-    # changes the deployed artifact and must redeploy. The trigger checker cannot
+    # and the index.html meta tag that ship in the qualified bundle, so editing
+    # it changes the artifact and must requalify. The trigger checker cannot
     # see it today: its expandGlob treats a bare filename include as a directory,
     # so `web/tsconfig.node.json`'s `include: ["vite.config.ts"]` expands to
     # nothing, web/vite.config.ts is never traced, and nothing it imports is
@@ -39,46 +39,45 @@ jobs:
   trigger-coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Web deploy trigger coverage
+      - uses: actions/checkout@v7
+      - name: Web build trigger coverage
         run: node .github/check-web-deploy-triggers.mjs
-      - name: Deployment Git provenance checkout regression
+      - name: Build provenance checkout regression
         run: node --test .github/deploy-build-identity.test.mjs
 
-  deploy:
+  qualify:
+    # Build and test only. Nothing in this workflow publishes, deploys or
+    # contacts a Skrynia service: the artifact is qualified here and an
+    # operator publishes it through the ordinary grant admin/CLI after an
+    # owner-approved migration.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       # The build identity generator uses both git describe (annotated tags)
       # and git show (commit timestamp). A shallow checkout has the correct
       # GITHUB_SHA but lacks the tag ancestry required for git describe.
-      # CI already fetches full history; the deploy build must do so as well.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Verify checkout provenance
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git describe
           git show -s --format=%cI "$GITHUB_SHA"
-      # Pin the revision independently of the builder container's git HEAD.
-      # The full checkout above supplies git describe and commit timestamps;
-      # ANTONINA_BUILD_COMMIT supplies the exact workflow revision. Skrynia
-      # independently clones full history when performing the remote build.
-      # build/version.json carries the revision for the post-deploy check.
-      # Web tests intentionally spawn and terminate process groups. Docker's
-      # --init supplies a PID 1 subreaper for orphaned grandchildren; without
-      # it, zombies persist in /proc even after SIGKILL and the process-cleanup
-      # tests correctly flag them as not reaped. The host CI job already has
-      # an init process and does not exhibit this difference.
-      - name: Verify build
+      # Pin the revision independently of the checkout's git HEAD: the full
+      # checkout supplies git describe and commit timestamps, and
+      # ANTONINA_BUILD_COMMIT supplies the exact workflow revision.
+      - name: Build
         env:
           ANTONINA_BUILD_COMMIT: ${{ github.sha }}
-        run: |
-          docker run --rm --init --user "$(id -u):$(id -g)" -e HOME=/tmp -e ANTONINA_BUILD_COMMIT -v "$PWD:/app" -w /app ghcr.io/ottojung/skrynia-builder:1.0.0-122-g9829feb make build
-          docker run --rm --init --user "$(id -u):$(id -g)" -e HOME=/tmp -e ANTONINA_BUILD_COMMIT -v "$PWD:/app" -w /app ghcr.io/ottojung/skrynia-builder:1.0.0-122-g9829feb npm test --prefix web
-      - name: Verify deployed identity
+        run: make build
+      - name: Verify built identity
         run: |
           set -euo pipefail
           test -f build/version.json
@@ -88,150 +87,31 @@ jobs:
             exit 1
           fi
           echo "build identity: $commit" >> "$GITHUB_STEP_SUMMARY"
-      - name: Deploy
-        uses: ottojung/Skrynia/action/deploy@14ed0b8e154a3a74e614fd0b86e790fe346a5a74
-        with:
-          namespace: antonina
-          skrynia-url: https://vau.place/_skrynia
-          subdir: .
-          builder: ghcr.io/ottojung/skrynia-builder:1.0.0-122-g9829feb
-          token: ${{ secrets.SKRYNIA_TOKEN }}
-      - name: Verify live deployment
-        run: |
-          set -euo pipefail
-          # This is the deployment verdict that does not require board
-          # credentials: Skrynia must answer, and the public artifact must be
-          # the exact commit this workflow just published.
-          curl --fail --retry 5 --retry-delay 5 https://vau.place/_skrynia/health
-          deployed_commit=""
-          for attempt in $(seq 1 12); do
-            deployed_version="$(curl --fail --retry 2 --retry-delay 2 https://vau.place/a/antonina/version.json)"
-            deployed_commit="$(printf '%s' "$deployed_version" | node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>process.stdout.write(JSON.parse(s).commit))')"
-            if [ "$deployed_commit" = "$GITHUB_SHA" ]; then
-              break
-            fi
-            echo "live deployment still names $deployed_commit; waiting for $GITHUB_SHA (attempt $attempt/12)"
-            sleep 5
-          done
-          if [ "$deployed_commit" != "$GITHUB_SHA" ]; then
-            echo "ERROR: live deployment names $deployed_commit but this workflow run is $GITHUB_SHA" >&2
-            exit 1
-          fi
-          printf '## Live deployment\n\nSkrynia is healthy and the live artifact is commit `%s`.\n\n' "$deployed_commit" >> "$GITHUB_STEP_SUMMARY"
-
+      - name: Web tests
+        run: npm test --prefix web
       - name: Provision Chrome and ChromeDriver
-        # This is the same provisioning the `smoke-probe` job in ci.yml does,
-        # and it is here for the same reason: the probe drives a real browser,
+        # The synthetic smoke drives a real browser against the built bundle,
         # and the runner image is not a contract about a *matching*
         # Chrome/chromedriver pair. ChromeDriver refuses to drive a browser of a
-        # different version, and that refusal is exit 2 — "the probe could not
-        # run" — not a broken board, so the summary below reports the two apart.
-        # Detecting the browser and exporting it also keeps a chromium-only
-        # image from falling through to chromedriver's Chrome-only search.
+        # different version, so detect both and hand the browser to the probe.
         run: |
           set -euo pipefail
           for candidate in google-chrome chromium chromium-browser; do
             if command -v "$candidate" >/dev/null 2>&1; then browser="$candidate"; break; fi
           done
           if [ -z "${browser:-}" ]; then
-            echo "::error::no Chrome or Chromium on PATH; the deploy smoke test cannot run here" >&2
+            echo "::error::no Chrome or Chromium on PATH; the synthetic smoke cannot run here" >&2
             exit 1
           fi
           command -v chromedriver
           "$browser" --version
           chromedriver --version
           echo "ANTONINA_CHROMIUM_BINARY=$(command -v "$browser")" >> "$GITHUB_ENV"
-      - name: Smoke test
-        # A functional probe, not a status code. `curl --fail` on index.html
-        # passes for a deployment whose board cannot be loaded at all, which is
-        # what the 0.1.1 rollout was: the page was served and the board was
-        # not readable. Board issue 74. scripts/deploy-smoke.mjs drives headless
-        # Chromium against the deployed URL and requires the application to
-        # start, and to load and verify it against the public trust anchor in
-        # ANTONINA_BOARD_TRUST_ANCHOR and read it with the board credential in
-        # ANTONINA_BOARD_CREDENTIAL; the issue list to be populated and the
-        # feed to be populated, and it prints the application's own error text
-        # when it is not.
-        #
-        # Read-only against the board, by construction: the probe only navigates
-        # and reads, submits no form, and never writes to the board. It does hold
-        # two secrets — the public trust anchor and the board credential — but
-        # both go only into a throwaway browser profile that is deleted when the
-        # step ends, and neither is printed, sent to the board, or written to any
-        # Antonina state directory.
-        #
-        # ANTONINA_BOARD_TRUST_ANCHOR is the board's *public trust anchor*: the
-        # single-line JSON `antonina board credential trust` prints, of exactly
-        # the shape {boardId, rootKeyId, rootPublicKey}.
-        #
-        # It is NOT the contents of $XDG_CONFIG_HOME/antonina/trust.json, which
-        # is the whole local credential store rather than one anchor, and it is
-        # not the board credential itself. This used to say otherwise and the
-        # probe's own shape check (checkTrustAnchorShape) would have rejected
-        # trust.json — so the two disagreed, and a secret set that way would have
-        # failed the deploy with a message about the required key set rather than
-        # about what to paste. The check is reject-only and runs before the
-        # browser starts, so a wrong secret fails loudly and immediately.
-        #
-        # Without both board secrets the authenticated board probe cannot run.
-        # That is repository configuration, not evidence that the deployment is
-        # broken. The step still verifies Skrynia health and the exact deployed
-        # build identity, then reports the authenticated probe as unavailable.
-        # When both secrets are configured, the full board-and-feed probe remains
-        # mandatory and fail-closed.
-        #
-        # This step runs *after* Deploy, so a red probe marks the run but does
-        # not stop the bundle that was just published. The verdict is therefore
-        # written to the run page as well as to the log: an operator opening a
-        # failed run learns what was published and what the board said about
-        # itself, not only that a step went red.
+      - name: Synthetic smoke
+        # The same suite ci.yml runs: the real built bundle against a disposable
+        # in-process board over the grant transport. It reads no deployed board
+        # and needs no board secrets. ANTONINA_WEB_DIST points it at the exact
+        # artifact `make build` produced instead of a second build.
         env:
-          ANTONINA_BOARD_TRUST_ANCHOR: ${{ secrets.ANTONINA_BOARD_TRUST_ANCHOR }}
-          ANTONINA_BOARD_CREDENTIAL: ${{ secrets.ANTONINA_BOARD_CREDENTIAL }}
-        run: |
-          set -euo pipefail
-          # The remaining probe needs both secrets. Missing secrets are an
-          # unavailable authenticated check, not a failed deployment. Say that
-          # loudly in both the log and run summary, and keep the hard checks
-          # above as the deployment verdict.
-          if [ -z "${ANTONINA_BOARD_TRUST_ANCHOR:-}" ] || [ -z "${ANTONINA_BOARD_CREDENTIAL:-}" ]; then
-            echo "::warning::authenticated board smoke skipped: ANTONINA_BOARD_TRUST_ANCHOR and/or ANTONINA_BOARD_CREDENTIAL is not configured"
-            printf '## Smoke test\n\n**AUTHENTICATED BOARD SMOKE SKIPPED** — the repository does not currently provide both board smoke-test secrets. The live deployment was verified by the preceding step.\n\n' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          # ANTONINA_BOARD_CREDENTIAL is the credential `antonina board
-          # credential` prints, as one line of JSON. It is a private key: it
-          # belongs in a repository secret, never in this file. The probe writes
-          # it only into a throwaway browser profile that is deleted when the
-          # step ends, and it never writes to the board.
-          # The two thresholds are policy, not leftovers: 1/1 is deliberate
-          # because the criterion in board issue 74 is that the board *loads
-          # and renders* on a real deployment, and a production board is never
-          # legitimately empty. Raise them only if the board has a documented
-          # floor above which an empty board is correct.
-          if output="$(node scripts/deploy-smoke.mjs --url https://vau.place/a/antonina/ --min-issues 1 --min-feed 1 2>&1)"; then
-            printf '## Smoke test\n\n```\n%s\n```\n' "$output" >> "$GITHUB_STEP_SUMMARY"
-            printf '%s\n' "$output"
-          else
-            status=$?
-            # The probe keeps its exit codes apart for exactly the reason this
-            # branch does: 1 means the deployment is broken, 2 means *this
-            # runner could not run the probe at all* — no chromedriver, or a
-            # Chrome/ChromeDriver version mismatch. Collapsing both into "the
-            # board could not be read" is the misdiagnosis the probe spends its
-            # own classification logic existing to prevent, reintroduced one
-            # layer up, and it would name a perfectly healthy board as broken.
-            if [ "$status" -eq 2 ]; then
-              printf '## Smoke test\n\n**PROBE COULD NOT RUN** (exit 2) — this build is live, but this runner could not run the smoke test, so the board was not read either way. Check the step log for a missing Chrome/chromedriver pair or a version mismatch.\n\n```\n%s\n```\n' "$output" >> "$GITHUB_STEP_SUMMARY"
-            else
-              printf '## Smoke test\n\n**SMOKE FAILED** (exit %s) — this build is live; the board could not be read.\n\n```\n%s\n```\n' "$status" "$output" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            # The probe's own words, verbatim, on the run page. A smoke test that
-            # can silently degrade is the bug this step exists to fix, so its
-            # failure text is what the operator is shown. The exit status is
-            # propagated unchanged, so a step that could not run fails the job
-            # for the same reason a broken board does.
-            printf '%s\n' "$output" >&2
-            exit "$status"
-          fi
+          ANTONINA_WEB_DIST: ${{ github.workspace }}/build
+        run: npm run test:deploy-smoke

@@ -55,6 +55,8 @@
  */
 import { createHash } from 'node:crypto';
 
+import { grantDouble } from './grant-double.mjs';
+
 const capabilityHash = (value) => createHash('sha256').update(value).digest('hex');
 
 function jsonResponse(value, status, etag) {
@@ -67,6 +69,7 @@ export function contractSkrynia() {
   const objects = new Map();
   const requests = [];
   let minted = 0;
+  const grant = grantDouble({ objects, requests });
 
   const keyOf = (url) => decodeURIComponent(String(url).split('/').at(-1));
   const etagOf = (entry) => `"v${entry.revision}"`;
@@ -75,6 +78,9 @@ export function contractSkrynia() {
   return {
     objects,
     requests,
+    programId: grant.programId,
+    grantToken: grant.token,
+    grantOptions: grant.options,
     /** The capability Skrynia minted for an object, as its POST response reported it. */
     capabilityOf(key) {
       for (const [name, entry] of objects) {
@@ -103,6 +109,8 @@ export function contractSkrynia() {
     get revision() { return boardEntry()?.revision ?? 0; },
     clearRequests() { requests.length = 0; },
     async fetch(url, init = {}) {
+      const handled = await grant.handle(url, init);
+      if (handled !== null) return handled;
       const method = init.method ?? 'GET';
       const key = keyOf(url);
       const body = init.body === undefined ? null : JSON.parse(String(init.body));

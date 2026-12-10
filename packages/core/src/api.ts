@@ -115,7 +115,7 @@ export class BoardTrustRequiredError extends AntoninaApiError {}
  */
 export class BoardStorageRejectedError extends AntoninaApiError {
   constructor(cause: unknown) {
-    super('Skrynia refused the storage capability in this board credential; copy a fresh credential from a board editor', { cause });
+    super("Skrynia refused this board credential's grant token; copy a fresh credential from a board editor", { cause });
   }
 }
 
@@ -164,6 +164,7 @@ function sameAnchor(left: BoardTrustAnchor, right: BoardTrustAnchor): boolean {
 
 export class BoardApi {
   private readonly store: SignedBoardStore;
+  private grantProgramId: string | null;
   private credential: BoardCredential | null;
   private anchor: BoardTrustAnchor | null;
   private rememberedHead: string | null;
@@ -173,10 +174,23 @@ export class BoardApi {
   private credentialRejection: CredentialRejection | null = null;
 
   constructor(options: BoardApiOptions = {}) {
-    this.store = new SignedBoardStore(options);
     this.credential = options.credential === undefined || options.credential === null
       ? null
       : parseBoardCredential(options.credential);
+    // A credential already names its storage access. When the caller did not
+    // configure the transport separately, the credential is the one source: its
+    // public program ID routes reads and its grant token authorizes writes.
+    // `addressSecret` is carried only for potential bootstrap use; ordinary
+    // operations take it from the credential passed to each call.
+    const grant = options.grant ?? (this.credential === null
+      ? undefined
+      : {
+        programId: this.credential.programId,
+        grantToken: this.credential.grantToken,
+        addressSecret: this.credential.addressSecret,
+      });
+    this.grantProgramId = grant?.programId?.toLowerCase() ?? null;
+    this.store = new SignedBoardStore(grant === undefined ? options : { ...options, grant });
     const credentialAnchor = this.credential === null ? null : credentialTrustAnchor(this.credential);
     const configuredAnchor = options.trustAnchor === undefined || options.trustAnchor === null
       ? null
@@ -243,13 +257,18 @@ export class BoardApi {
    * credential. The only way to create a board; reading never does, and a
    * second initializer is refused instead of taking the trust root.
    */
-  async initialize(initialBoard: Board = emptyBoard()): Promise<BoardInitialization> {
-    if (await this.store.signedBoardExists()) {
+  async initialize(
+    initialBoard: Board = emptyBoard(),
+    grant?: { programId: string; grantToken: string; addressSecret?: string },
+  ): Promise<BoardInitialization> {
+    if (await this.store.signedBoardExists(grant?.programId ?? this.grantProgramId ?? undefined)) {
       throw new AntoninaApiError('The Antonina board already exists');
     }
-    const initialized = await this.store.initialize(initialBoard);
+    const initialized = await this.store.initialize(initialBoard, grant);
     this.anchor = credentialTrustAnchor(initialized.credential);
     this.credential = initialized.credential;
+    this.grantProgramId = initialized.credential.programId;
+    this.store.adoptGrantProgramId(initialized.credential.programId);
     await this.acceptStored(initialized);
     this.storageRejected = false;
     return {
@@ -289,6 +308,15 @@ export class BoardApi {
     const anchor = credentialTrustAnchor(credential);
     if (this.anchor !== null && !sameAnchor(this.anchor, anchor)) {
       throw new AntoninaApiError('Antonina credential does not match the trusted board root');
+    }
+    if (this.grantProgramId === null) {
+      // A fresh client learns the public routing ID from the credential it
+      // adopts. Without this the credential verifies, but the public pointer
+      // read has no program to address.
+      this.grantProgramId = credential.programId;
+      this.store.adoptGrantProgramId(credential.programId);
+    } else if (credential.programId !== this.grantProgramId) {
+      throw new AntoninaApiError('Antonina credential names a different grant program than this client is configured for');
     }
 
     this.anchor = anchor;
@@ -636,6 +664,11 @@ export class BoardApi {
   /** Fast materialized reads are addressed by the same one board key. */
   private async fastReadCredential(): Promise<BoardCredential> {
     if (this.credential === null) {
+      // Same reasoning as readStored: without a credential there is no address
+      // secret, and without a configured program ID no route to probe with.
+      if (this.grantProgramId === null) {
+        throw new BoardTrustRequiredError('Antonina board credential is required');
+      }
       if (!await this.store.signedBoardExists()) throw new BoardMissingError();
       throw new BoardTrustRequiredError('Antonina board exists; this client has no board credential');
     }
@@ -673,6 +706,14 @@ export class BoardApi {
    */
   private async readStored(_anchor: BoardTrustAnchor | null = this.anchor): Promise<StoredSignedBoard> {
     if (this.credential === null) {
+      // Without a credential there is no address secret, and without a
+      // configured program ID there is no route to ask whether a board exists.
+      // The honest answer is the credential screen, not a fabricated "missing"
+      // or a transport error: both would misreport a board this client cannot
+      // address.
+      if (this.grantProgramId === null) {
+        throw new BoardTrustRequiredError('Antonina board credential is required');
+      }
       if (await this.store.signedBoardExists()) {
         throw new BoardTrustRequiredError('Antonina board exists; this client has no board credential');
       }
@@ -707,7 +748,14 @@ export class BoardApi {
       this.storageRejected = false;
       return stored;
     } catch (error) {
-      if (error instanceof SignedBoardStoreError && error.status === 403 && error.method === 'PUT') {
+      // A definitive refusal of this credential's write authority leaves the
+      // client read-only until it is given a credential copied after the grant
+      // was repaired. The grant names the refusal; the HTTP status is not the
+      // authority any more.
+      if (error instanceof SignedBoardStoreError
+          && (error.code === 'invalid_grant_user_token'
+            || error.code === 'grant_operation_forbidden'
+            || error.code === 'location_not_authorized')) {
         this.storageRejected = true;
         throw new BoardStorageRejectedError(error);
       }

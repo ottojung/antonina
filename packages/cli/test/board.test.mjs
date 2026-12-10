@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fakeSkrynia } from '../../core/test/fake-skrynia.mjs';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -54,10 +55,41 @@ function client(server, options = {}) {
   let sequence = 0;
   return new BoardApi({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date(STAMP),
     newId: () => `cli-${++sequence}`,
     ...options,
   });
+}
+
+
+/**
+ * A real local HTTP endpoint around the in-memory grant double.
+ *
+ * The CLI's normal path builds its client from configuration and uses the
+ * global fetch, so an adoption test has to reach a real endpoint without
+ * replacing a global. This bridges only to the disposable double.
+ */
+async function grantHttpBridge(server) {
+  const http = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const reply = await server.fetch(`http://127.0.0.1${request.url}`, {
+      method: request.method,
+      headers: request.headers,
+      body: body.length === 0 ? undefined : new Uint8Array(body),
+    });
+    response.statusCode = reply.status;
+    reply.headers.forEach((value, name) => response.setHeader(name, value));
+    response.end(Buffer.from(await reply.arrayBuffer()));
+  });
+  await new Promise((resolve) => http.listen(0, '127.0.0.1', resolve));
+  const address = http.address();
+  return {
+    url: `http://127.0.0.1:${typeof address === 'object' && address !== null ? address.port : 0}`,
+    close: () => new Promise((resolve) => http.close(resolve)),
+  };
 }
 
 function memoryIo() {
@@ -141,7 +173,7 @@ test('board CLI requires author from flag or environment', async () => {
 test('no board CLI command creates a missing board', async () => {
   const server = fakeSkrynia();
   const methods = [];
-  const reader = client(server, { fetch: async (url, init = {}) => { methods.push(init.method); return server.fetch(url, init); } });
+  const reader = client(server, { fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; } });
 
   for (const command of [['list', '--page', '1'], ['access'], ['queue', 'list', '--page', '1'], ['create', 'Mine']]) {
     const { code, err } = await run(command, { createClient: () => reader });
@@ -175,7 +207,7 @@ test('mutating commands name initialization before they demand a credential', as
   const server = fakeSkrynia();
   const missing = 'antonina board: Antonina board does not exist; run: antonina board initialize to create it';
   const methods = [];
-  const reader = client(server, { fetch: async (url, init = {}) => { methods.push(init.method); return server.fetch(url, init); } });
+  const reader = client(server, { fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; } });
 
   for (const command of [
     ['access'],
@@ -236,6 +268,62 @@ test('a missing board fails closed for a client that holds a valid credential', 
   assert.equal(server.signed, null);
 });
 
+test('board CLI adopts a v2 credential from its config files over the grant transport', async () => {
+  const server = fakeSkrynia();
+  const owner = client(server);
+  const initialized = await owner.initialize();
+  await owner.createIssue('Configured', 'read through the files');
+  const bridge = await grantHttpBridge(server);
+  const config = configDirectory({
+    'trust.json': serializeBoardTrustAnchor(initialized.trustAnchor),
+    'credential.json': serializeBoardCredential(initialized.credential),
+  });
+  try {
+    const capture = memoryIo();
+    const code = await runBoardCommand(['list', '--page', '1', '--json'], {
+      env: { ...config.env, [BOARD_BASE_URL_ENV]: bridge.url },
+      home: config.home,
+      io: capture.io,
+    });
+    assert.equal(code, 0, capture.err.join('\n'));
+    const listed = JSON.parse(capture.out[0]);
+    assert.equal(listed[0].title, 'Configured');
+    // The adopted credential drives the grant wire only: no request used the
+    // retired namespace transport.
+    assert.deepEqual(server.requests.filter((request) => !request.grant).map((request) => request.method), []);
+  } finally {
+    await bridge.close();
+    rmSync(config.root, { recursive: true, force: true });
+  }
+});
+
+test('board CLI refuses a v1 credential instead of falling back to it', async () => {
+  const server = fakeSkrynia();
+  const initialized = await client(server).initialize();
+  // The v1 shape, carrying the old one-field storage authority.
+  const v1 = {
+    schemaVersion: 1,
+    boardId: initialized.credential.boardId,
+    rootKeyId: initialized.credential.rootKeyId,
+    rootPublicKey: initialized.credential.rootPublicKey,
+    keyId: initialized.credential.keyId,
+    publicKey: initialized.credential.publicKey,
+    privateKey: initialized.credential.privateKey,
+    storageCapability: initialized.credential.addressSecret,
+  };
+  const config = configDirectory({
+    'trust.json': serializeBoardTrustAnchor(initialized.trustAnchor),
+    'credential.json': JSON.stringify(v1),
+  });
+  try {
+    const { code, err } = await run(['list', '--page', '1'], { env: config.env, home: config.home });
+    assert.equal(code, 1);
+    assert.match(err.join('\n'), /credential is malformed/);
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
+});
+
 test('board CLI reports an existing board instead of taking the trust root again', async () => {
   const server = fakeSkrynia();
   await client(server).initialize();
@@ -258,6 +346,34 @@ test('board CLI reports the integrity anchor and board credential after initiali
   assert.equal(server.signed.revision, 1);
 });
 
+test('board CLI bootstraps initialization from the public program ID and a private grant token file', async () => {
+  const server = fakeSkrynia();
+  const dir = mkdtempSync(join(tmpdir(), 'antonina-grant-token-'));
+  const tokenFile = join(dir, 'grant-token');
+  writeFileSync(tokenFile, server.grantToken + '\n', { mode: 0o600 });
+
+  // Deliberately no grant configured on the client: these two inputs are the
+  // only source, so the test proves the flags reach initialization.
+  const { code, out, err } = await run(
+    ['initialize', '--json', '--program-id', server.programId, '--grant-token-file', tokenFile],
+    { createClient: () => client(server, { grant: undefined }) },
+  );
+  assert.equal(code, 0, err.join('\n'));
+  const printed = JSON.parse(out[0]);
+  assert.equal(printed.credential.programId, server.programId);
+  assert.equal(printed.credential.grantToken, server.grantToken);
+
+  // A token file another user could read is refused before its contents are used.
+  const publicFile = join(dir, 'public-token');
+  writeFileSync(publicFile, server.grantToken, { mode: 0o644 });
+  const refused = await run(
+    ['initialize', '--program-id', server.programId, '--grant-token-file', publicFile],
+    { createClient: () => client(fakeSkrynia(), { grant: undefined }) },
+  );
+  assert.equal(refused.code, 1);
+  assert.match(refused.err.join('\n'), /group- or world-accessible/);
+});
+
 test('board CLI hands the initializer the integrity anchor and board credential', async () => {
   const server = fakeSkrynia();
   const { out } = await run(['initialize'], { createClient: () => client(server) });
@@ -268,9 +384,11 @@ test('board CLI hands the initializer the integrity anchor and board credential'
   assert.equal(serializeBoardTrustAnchor(anchor), out[2]);
   assert.equal(out[3], 'Board credential (secret; grants full access):');
   assert.equal(serializeBoardCredential(credential), out[4]);
-  // The credential carries the capability Skrynia minted for the pointer object
-  // itself, which is what authorizes every later CAS of that object.
-  assert.equal(credential.storageCapability, server.capabilityOf('board-v2'));
+  // The credential carries the shard-address secret and the grant write
+  // token as separate values, plus the public program ID.
+  assert.match(credential.addressSecret, /^[0-9a-f]{64}$/);
+  assert.equal(credential.programId, server.programId);
+  assert.equal(credential.grantToken, server.grantToken);
   assert.equal(credential.rootKeyId, anchor.rootKeyId);
 });
 
@@ -283,9 +401,11 @@ test('board CLI prints only the credential for a pipe-friendly initialization', 
   assert.equal(out.length, 1);
   const credential = JSON.parse(out[0]);
   assert.equal(out[0], serializeBoardCredential(credential));
-  // The credential carries the capability Skrynia minted for the pointer object
-  // itself, which is what authorizes every later CAS of that object.
-  assert.equal(credential.storageCapability, server.capabilityOf('board-v2'));
+  // The credential carries the shard-address secret and the grant write
+  // token as separate values, plus the public program ID.
+  assert.match(credential.addressSecret, /^[0-9a-f]{64}$/);
+  assert.equal(credential.programId, server.programId);
+  assert.equal(credential.grantToken, server.grantToken);
 });
 
 test('board CLI prints only the public integrity anchor for a pipe-friendly initialization', async () => {
@@ -355,7 +475,7 @@ test('a pipe-friendly initialization leaves stdout empty when the board already 
     assert.equal(code, 1);
     assert.deepEqual(out, []);
     assert.match(err[0], /already exists/);
-    assert.equal(/storageCapability|rootKeyId/.test(err.join('\n')), false);
+    assert.equal(/addressSecret|rootKeyId/.test(err.join('\n')), false);
   }
 });
 
@@ -405,7 +525,7 @@ test('a board command refuses a config file it cannot parse and names its path',
   assert.match(badShape.err[0], /credential\.json: Antonina board credential is malformed/);
 
   // The rejected value's secret never reaches the operator's terminal.
-  assert.equal(/storageCapability|privateKey/.test(badShape.err.join('\n')), false);
+  assert.equal(/addressSecret|privateKey/.test(badShape.err.join('\n')), false);
 });
 
 test('a board command has no identity when the config files are absent', async () => {
@@ -535,7 +655,8 @@ test('board CLI never inspects an issue id shape, only that it is non-empty', as
   const watched = client(board.server, {
     credential: board.initialized.credential,
     trustAnchor: board.initialized.trustAnchor,
-    fetch: async (url, init = {}) => { methods.push(init.method ?? 'GET'); return board.server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await board.server.fetch(url, init); methods.push(board.server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: board.server.grantOptions,
   });
 
   // An empty reference is the one client-side refusal.
@@ -562,7 +683,8 @@ test('board CLI refuses a duplicated queue reorder without writing it', async ()
   const watched = client(board.server, {
     credential: board.initialized.credential,
     trustAnchor: board.initialized.trustAnchor,
-    fetch: async (url, init = {}) => { methods.push(init.method ?? 'GET'); return board.server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await board.server.fetch(url, init); methods.push(board.server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: board.server.grantOptions,
   });
 
   const { code, out, err } = await run(['queue', 'reorder', board.ids[0], board.ids[0]], { createClient: () => watched });

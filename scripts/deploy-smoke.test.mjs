@@ -48,7 +48,8 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, dirname, join, normalize, resolve } from 'node:path';
@@ -63,7 +64,9 @@ import {
 } from './deploy-smoke.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const webDist = join(repoRoot, 'web', 'dist');
+// CI points this at the artifact `make build` produced (`build/`); a local
+// run uses the ordinary web build output.
+const webDist = process.env.ANTONINA_WEB_DIST ?? join(repoRoot, 'web', 'dist');
 const probeScript = join(repoRoot, 'scripts', 'deploy-smoke.mjs');
 const APP_PATH = '/a/antonina/';
 
@@ -126,6 +129,7 @@ async function startLocalAntonina(boardMode) {
   const { BoardApi } = await import(join(repoRoot, 'packages', 'core', 'dist', 'api.js'));
   const { SignedBoardStore } = await import(join(repoRoot, 'packages', 'core', 'dist', 'board-store.js'));
   const { credentialTrustAnchor, serializeBoardTrustAnchor, serializeBoardCredential } = await import(join(repoRoot, 'packages', 'core', 'dist', 'credential.js'));
+  const { decodeGrantFrame, encodeGrantFrame } = await import(join(repoRoot, 'packages', 'core', 'dist', 'grant.js'));
   const { fakeSkrynia } = await import(join(repoRoot, 'packages', 'core', 'test', 'fake-skrynia.mjs'));
 
   // The failure mode is switched on only after the fixture board is committed,
@@ -154,14 +158,9 @@ async function startLocalAntonina(boardMode) {
     return new Promise((done, fail) => {
       const chunks = [];
       request.on('data', (chunk) => chunks.push(chunk));
-      request.on('end', () => done(Buffer.concat(chunks).toString('utf8')));
+      request.on('end', () => done(Buffer.concat(chunks)));
       request.on('error', fail);
     });
-  }
-
-  /** The last path segment: the Skrynia object key, still percent-encoded. */
-  function keyOf(pathname) {
-    return decodeURIComponent(pathname.split('/').at(-1));
   }
 
   async function handle(request, response) {
@@ -171,39 +170,47 @@ async function startLocalAntonina(boardMode) {
       response.end(body === undefined ? '' : JSON.stringify(body));
     };
     if (url.pathname === '/_skrynia/health') return send(200, { ok: true });
-    if (url.pathname.startsWith('/_skrynia/store/antonina/')) {
-      const isRead = request.method === 'GET';
+    // The deployment's one binary route: POST /_skrynia/ carrying program_id32
+    // plus the ordinary grant frame. The retired /store/... surface is not
+    // served here at all, so a client that still used it would be red.
+    if (url.pathname === '/_skrynia/' && request.method === 'POST') {
+      const raw = await readBody(request);
+      let op = null;
+      let key = null;
+      try {
+        const { header } = decodeGrantFrame(raw.subarray(32));
+        op = String(header.op);
+        key = typeof header.key === 'string' ? header.key.replace(/^antonina\//, '') : null;
+      } catch {
+        // A malformed frame is the transport's own failure to report.
+      }
+      const isRead = op === 'get' || op === 'head';
+      if (broken && isRead && key !== null) served.add(key);
       if (broken && isRead && boardMode === 'server-error') {
         return send(500, { error: 'skrynia storage backend unavailable' });
       }
-      const body = await readBody(request);
       const answer = await skrynia.fetch(request.url, {
-        method: request.method,
+        method: 'POST',
         headers: new Headers(request.headers),
-        body: body === '' ? undefined : body,
+        body: new Uint8Array(raw),
       });
-      // `Response.body` is a stream; what this server has to write is the text.
-      const text = await answer.text();
+      let bytes = new Uint8Array(await answer.arrayBuffer());
       // The 0.1.1 shape: the app is served fine, the board under it cannot be
       // verified. The signed head is rewritten on the way out, so the signature
       // no longer covers what is being served. It is rewritten in transit rather
       // than in the store, so what is stored stays valid and the only thing that
       // is broken is the deployment serving it.
-      if (broken && isRead && boardMode === 'tampered' && keyOf(url.pathname) === 'board-v2') {
-        served.add(keyOf(url.pathname));
-        const altered = withTamperedHead(text);
+      if (broken && isRead && boardMode === 'tampered' && key === 'board-v2') {
+        const altered = withTamperedHeadFrame(bytes);
         if (altered !== null) {
-          tampered.add(keyOf(url.pathname));
-          const etag = answer.headers.get('ETag');
-          return send(200, altered, etag === null ? {} : { ETag: etag });
+          tampered.add(key);
+          bytes = altered;
         }
       }
-      const etag = answer.headers.get('ETag');
       response.writeHead(answer.status, {
-        'Content-Type': answer.headers.get('Content-Type') ?? 'application/json',
-        ...(etag === null ? {} : { ETag: etag }),
+        'Content-Type': answer.headers.get('Content-Type') ?? 'application/octet-stream',
       });
-      return response.end(text);
+      return response.end(Buffer.from(bytes));
     }
     if (url.pathname.startsWith(APP_PATH)) return serveStatic(url.pathname, response);
     return send(404, { error: 'not found' });
@@ -230,15 +237,34 @@ async function startLocalAntonina(boardMode) {
    * and reachable — the failure is then exactly "the signature does not cover
    * what is being served", which is what the case is named for.
    */
-  function withTamperedHead(body) {
+  /**
+   * One grant get reply with the served pointer's head altered.
+   *
+   * The reply's own byte count and digest are recomputed for the altered body,
+   * so the client's acknowledgement check passes and the failure under test is
+   * the board's verification, not a transport complaint about mismatched bytes.
+   */
+  function withTamperedHeadFrame(frame) {
+    let decoded;
+    try { decoded = decodeGrantFrame(frame); } catch { return null; }
+    const { header, body } = decoded;
+    if (header.ok !== true || header.result === null || typeof header.result !== 'object') return null;
     let value;
-    try { value = JSON.parse(body); } catch { return null; }
+    try { value = JSON.parse(new TextDecoder().decode(body)); } catch { return null; }
     if (value === null || typeof value !== 'object' || typeof value.head !== 'string') return null;
     const altered = structuredClone(value);
     // One character changed, so this is still a well-formed digest reference
     // and the failure cannot be mistaken for a malformed store.
     altered.head = `sha256:${altered.head.slice('sha256:'.length, -1)}${altered.head.endsWith('A') ? 'B' : 'A'}`;
-    return altered;
+    const alteredBody = new TextEncoder().encode(JSON.stringify(altered));
+    return encodeGrantFrame({
+      ...header,
+      result: {
+        ...header.result,
+        bytes: alteredBody.length,
+        sha256: createHash('sha256').update(alteredBody).digest('hex'),
+      },
+    }, alteredBody);
   }
 
   function serveStatic(pathname, response) {
@@ -261,7 +287,7 @@ async function startLocalAntonina(boardMode) {
 
   // Real board, real signing, real verification: this fixture uses the same core
   // code the browser bundle uses, over the same HTTP shape.
-  const board = new SignedBoardStore({ baseUrl: `${origin}/_skrynia` });
+  const board = new SignedBoardStore({ baseUrl: `${origin}/_skrynia`, grant: skrynia.grantOptions });
   const initialized = await board.initialize();
   const trustAnchor = credentialTrustAnchor(initialized.credential);
   const client = new BoardApi({ baseUrl: `${origin}/_skrynia`, credential: initialized.credential, trustAnchor });
@@ -512,115 +538,20 @@ test('the deploy workflow provisions a browser for the probe, the way ci.yml doe
   );
 });
 
-test('the deploy step reports a probe that could not run differently from a board that could not be read', () => {
-  // Executed, not read. The whole point of the review's Error 1 is that the
-  // wrong wording is *invisible* in a reading of the workflow — it looks
-  // deliberate — and the only thing that catches it is running the step's own
-  // shell with a probe that exits 2 and reading the summary it wrote.
-  const summary = runDeploySmokeStep({ probeExit: 2 });
-  assert.equal(summary.status, 2, `expected the step to fail with the probe's status\n${summary.stdout}${summary.stderr}`);
-  assert.match(summary.step, /could not run/i, 'an exit 2 is not reported as a probe that could not run');
-  assert.doesNotMatch(
-    summary.step,
-    /the board could not be read/,
-    'an exit 2 is reported as an unreadable board, which is the misdiagnosis the probe exists to prevent',
-  );
-
-  const broken = runDeploySmokeStep({ probeExit: 1 });
-  assert.equal(broken.status, 1);
-  assert.match(broken.step, /the board could not be read/, 'an exit 1 is not reported as an unreadable board');
-  assert.doesNotMatch(
-    broken.step,
-    /could not run/i,
-    'an exit 1 is reported as a probe that could not run, so a real board failure would be blamed on the runner',
-  );
-
-  // And the pass path still says what the probe said, with no verdict invented.
-  const healthy = runDeploySmokeStep({ probeExit: 0 });
-  assert.equal(healthy.status, 0);
-  assert.doesNotMatch(healthy.step, /FAILED/);
-  assert.match(healthy.step, /probe: loaded/, 'the pass path drops the probe output it is given');
-});
-
-/**
- * The `run:` body of the deploy workflow's Smoke test step, as shell source.
- *
- * Read out of the YAML rather than kept as a copy, so the test cannot pass
- * against a step the workflow no longer has. The block scalar is located by its
- * `- name: Smoke test` marker and its `run: |` header, and ends at the first
- * line that is not indented further than the header — which is the next key of
- * the same step or the next step.
- */
-function deploySmokeStepScript() {
+test('the qualification workflow smokes the built artifact and never publishes', () => {
   const yaml = readFileSync(join(repoRoot, '.github', 'workflows', 'web-deploy.yml'), 'utf8');
-  const name = yaml.search(/^ {6}- name: Smoke test$/m);
-  assert.notEqual(name, -1, '.github/workflows/web-deploy.yml has no "Smoke test" step');
-  const header = yaml.indexOf('run: |', name);
-  assert.notEqual(header, -1, 'the Smoke test step has no `run: |` body');
-  const rest = yaml.slice(header + 'run: |'.length).replace(/^\n/, '');
-  const lines = rest.split('\n');
-  const body = [];
-  for (const line of lines) {
-    if (line.trim() === '') { body.push(''); continue; }
-    if (!/^\s/.test(line)) break;
-    body.push(line);
-  }
-  while (body.length > 0 && body[body.length - 1] === '') body.pop();
-  const indent = Math.min(...body.filter((line) => line !== '').map((line) => line.length - line.trimStart().length));
-  assert.ok(Number.isFinite(indent) && indent > 0, 'could not determine the Smoke test step indentation');
-  return body.map((line) => (line === '' ? '' : line.slice(indent))).join('\n');
-}
-
-/**
- * Runs the deploy step's own shell, with a fake `node` standing in for the
- * probe and a fake `curl`, and returns its exit status, output and the
- * `$GITHUB_STEP_SUMMARY` it wrote.
- *
- * This is what makes the deploy wiring observable. Reading the workflow tells
- * you what it says; this tells you what an operator is shown, which is the
- * thing the review's Error 1 was actually about.
- */
-function runDeploySmokeStep({ probeExit }) {
-  const dir = mkdtempSync(join(tmpdir(), 'antonina-deploy-step-'));
-  try {
-    const bin = join(dir, 'bin');
-    mkdirSync(bin);
-    const summaryPath = join(dir, 'summary.md');
-    // The step calls `node scripts/deploy-smoke.mjs ...`; this is the only `node`
-    // it will find, so the step's own logic runs against a chosen status.
-    writeFileSync(join(bin, 'node'), `#!/bin/sh
-echo "probe: loaded ${probeExit === 0 ? 'https://vau.place/a/antonina/' : ''}"
-echo "probe: the application said something" >&2
-exit ${probeExit}
-`);
-    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nexit 0\n');
-    chmodSync(join(bin, 'node'), 0o755);
-    chmodSync(join(bin, 'curl'), 0o755);
-    const script = deploySmokeStepScript();
-    const scriptPath = join(dir, 'step.sh');
-    writeFileSync(scriptPath, script);
-    const run = spawnSync('bash', [scriptPath], {
-      encoding: 'utf8',
-      env: {
-        PATH: `${bin}:${process.env.PATH}`,
-        HOME: dir,
-        GITHUB_STEP_SUMMARY: summaryPath,
-        // The step's own guard, satisfied, so the run reaches the probe rather
-        // than failing on its inputs and proving nothing about the branching.
-        ANTONINA_BOARD_TRUST_ANCHOR: '{"boardId":"b","rootKeyId":"ed25519:' + 'A'.repeat(43) + '","rootPublicKey":"B"}',
-        ANTONINA_BOARD_CREDENTIAL: '{"boardId":"b","privateKey":"B"}',
-      },
-    });
-    return {
-      status: run.status,
-      stdout: run.stdout ?? '',
-      stderr: run.stderr ?? '',
-      step: existsSync(summaryPath) ? readFileSync(summaryPath, 'utf8') : '',
-    };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
+  // The smoke is the synthetic suite, run against the exact artifact the build
+  // step produced rather than a second build.
+  assert.match(yaml, /^        run: npm run test:deploy-smoke$/m);
+  assert.match(yaml, /ANTONINA_WEB_DIST: \$\{\{ github\.workspace \}\}\/build/);
+  // The retired publication path is gone, not disabled by a flag: no deploy
+  // action, no production credential, no old namespace endpoint, no live probe.
+  assert.doesNotMatch(yaml, /ottojung\/Skrynia\/action\/deploy/);
+  assert.doesNotMatch(yaml, /\$\{\{ secrets\./);
+  assert.doesNotMatch(yaml, /vau\.place\/_skrynia/);
+  assert.doesNotMatch(yaml, /curl/);
+  assert.doesNotMatch(yaml, /^      - name: Deploy$/m);
+});
 
 // The three browser cases share one set of fixtures, and only they need them:
 // the timeout, spawn-failure and classification cases below run with no browser
@@ -714,9 +645,10 @@ test('a deployment whose board store errors fails with the application error, ex
     () => runProbe(probeOptions(brokenStore)),
     (error) => {
       assert.ok(error instanceof SmokeFailure);
-      // The wording is the real store's, not the hand-rolled fixture's: the pointer
-      // key is still board-v2, and ShardedBoardStore is what phrases the failure.
-      assert.match(error.message, /Skrynia GET Antonina board-v2 failed \(500\)/);
+      // The wording is the real transport's, not the hand-rolled fixture's: a
+      // 500 from the grant endpoint is an unavailable endpoint, and the board's
+      // own error view carries it.
+      assert.match(error.message, /grant endpoint unavailable/);
       return true;
     },
   );
@@ -724,7 +656,7 @@ test('a deployment whose board store errors fails with the application error, ex
   const run = await runProbeProcess(brokenStore);
   assert.equal(run.status, 1, `expected exit 1, got ${run.status}\n${run.stdout}${run.stderr}`);
   assert.match(run.stderr, /SMOKE FAILED/);
-  assert.match(run.stderr, /board-v2 failed \(500\)/);
+  assert.match(run.stderr, /grant endpoint unavailable/);
 });
 
 test('a board that cannot be read is never reported as a pass, with or without a credential', { timeout: 180_000 }, async () => {
@@ -845,7 +777,9 @@ test('the probe\'s duplicated key lists are the core parsers\' own key lists', a
     keyId: `ed25519:${'C'.repeat(43)}`,
     publicKey: 'D'.repeat(43),
     privateKey: 'E'.repeat(43),
-    storageCapability: 'f'.repeat(64),
+    addressSecret: 'f'.repeat(64),
+    programId: 'a'.repeat(64),
+    grantToken: 'synthetic-grant-token',
   };
 
   // The probe's own lists, not hand-written ones: a test that spelled the keys

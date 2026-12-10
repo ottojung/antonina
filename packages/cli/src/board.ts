@@ -16,6 +16,7 @@ import {
   serializeBoardTrustAnchor,
   type BoardCredential,
 } from '../../core/src/credential.js';
+import { readFileSync, statSync } from 'node:fs';
 import { canonicalJson, type CanonicalValue } from '../../core/src/canonical.js';
 import {
   DEFAULT_FEED_LIMIT,
@@ -77,7 +78,7 @@ function requireIssueId(raw: string | undefined, name: string): IssueId {
  * contract while the core migration lands.
  */
 interface BoardClient {
-  initialize(): Promise<BoardInitialization>;
+  initialize(initialBoard?: Board, grant?: { programId: string; grantToken: string }): Promise<BoardInitialization>;
   verifyCredential(): Promise<BoardAccessState>;
   getCredential(): BoardCredential | null;
   getQueue(): Promise<IssueId[]>;
@@ -291,6 +292,29 @@ function defaultClient(context: BoardCommandContext): BoardApi {
  * them. Naming a single file rather than also naming an environment variable is
  * deliberate: the CLI reads the file, so the file is the advice.
  */
+/**
+ * Reads the opaque grant token from a private file. The token is a write
+ * authority: it is never accepted as argv or env, and a file another user can
+ * read is refused before its contents are used.
+ */
+function readGrantTokenFile(path: string): string {
+  let info;
+  try {
+    info = statSync(path);
+  } catch (error) {
+    throw new AntoninaApiError('could not read grant token file ' + path, { cause: error });
+  }
+  if (!info.isFile()) throw new AntoninaApiError('grant token file must be a regular file');
+  if ((info.mode & 0o077) !== 0) {
+    throw new AntoninaApiError('grant token file must not be group- or world-accessible');
+  }
+  const token = readFileSync(path, 'utf8').trim();
+  if (token.length === 0 || token.length > 4096) {
+    throw new AntoninaApiError('grant token file must contain one non-empty opaque token');
+  }
+  return token;
+}
+
 const CREDENTIAL_ADVICE = 'save the shared board credential as'
   + ' $XDG_CONFIG_HOME/antonina/credential.json';
 
@@ -318,14 +342,22 @@ async function execute(
     case 'initialize': {
       const credentialFlag = flag(parsed.args, '--credential');
       const trustFlag = flag(credentialFlag.rest, '--trust-anchor');
-      if (trustFlag.rest.length !== 0) throw new AntoninaApiError('unexpected arguments for initialize');
+      const programOption = option(trustFlag.rest, '--program-id');
+      const tokenOption = option(programOption.rest, '--grant-token-file');
+      if (tokenOption.rest.length !== 0) throw new AntoninaApiError('unexpected arguments for initialize');
       if (credentialFlag.value && trustFlag.value) {
         throw new AntoninaApiError('initialize prints one value at a time; pass either --credential or --trust-anchor');
       }
       if (parsed.json && (credentialFlag.value || trustFlag.value)) {
         throw new AntoninaApiError('--json cannot be combined with --credential or --trust-anchor');
       }
-      const initialized = await client.initialize();
+      if ((programOption.value === undefined) !== (tokenOption.value === undefined)) {
+        throw new AntoninaApiError('--program-id and --grant-token-file are supplied together');
+      }
+      const grant = programOption.value === undefined
+        ? undefined
+        : { programId: programOption.value, grantToken: readGrantTokenFile(tokenOption.value!) };
+      const initialized = await client.initialize(undefined, grant);
       if (credentialFlag.value) return { mode: 'credential', value: initialized.credential };
       if (trustFlag.value) return { mode: 'trust', value: initialized.trustAnchor };
       return { mode: 'initialize', value: initialized };

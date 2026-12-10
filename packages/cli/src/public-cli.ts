@@ -38,6 +38,8 @@ const OPTION_HELP: Readonly<Record<string, string>> = {
   '--body': 'Text body.',
   '--confirm': 'Confirm the destructive operation.',
   '--credential': 'Print only the initialized credential.',
+  '--program-id': 'Public 32-byte grant program ID (64 hexadecimal characters) for initialization.',
+  '--grant-token-file': 'Read the opaque shared grant token from a private file (absolute path, not group/world accessible) for initialization.',
   '--cwd': 'Directory THIS invocation runs in. Accepted on every run, including one with --steer; also becomes the agent\'s declared default for later runs. Never inherited from the invoking shell. A backend that cannot honour a named directory refuses by name, at new, at run, at --steer, and at new --fork (which inherits the source\'s declared directory), rather than running somewhere else: including for a directory the agent declared earlier, so a run that names no --cwd of its own is refused too.',
   '--days': 'Retention age in days, measured from the later of the agent\'s finished_at and its own created_at. A fork created today from a session that finished three months ago is therefore kept for the full window from today; measuring from finished_at alone would let a sweep delete that clone, which is the last copy of that history once the source is gone.',
   '--description': 'Human-readable description.',
@@ -101,7 +103,13 @@ const BOARD_SPECS: readonly CommandSpec[] = [
     path: ['initialize'],
     summary: 'Initialize the board.',
     flags: ['--credential', '--trust-anchor'],
-    normalize: (p) => ['initialize', ...flagArgs(p, ['--credential', '--trust-anchor']), ...jsonArg(p)],
+    values: ['--program-id', '--grant-token-file'],
+    normalize: (p) => [
+      'initialize',
+      ...flagArgs(p, ['--credential', '--trust-anchor']),
+      ...valueArgs(p, ['--program-id', '--grant-token-file']),
+      ...jsonArg(p),
+    ],
   }),
   withJson({
     path: ['access'],

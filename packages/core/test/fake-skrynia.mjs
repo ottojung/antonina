@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 
+import { grantDouble } from './grant-double.mjs';
+
 function jsonResponse(value, status, etag) {
   const headers = { 'Content-Type': 'application/json' };
   if (etag !== undefined) headers.ETag = etag;
@@ -26,6 +28,17 @@ export function fakeSkrynia() {
   const issued = new Map();
   let beforePut = null;
   let minted = 0;
+  const grant = grantDouble({
+    objects,
+    requests,
+    beforeMutation: async ({ key }) => {
+      if (key === 'board-v2' && beforePut) {
+        const hook = beforePut;
+        beforePut = null;
+        await hook();
+      }
+    },
+  });
 
   function keyOf(url) {
     const parts = String(url).split('/');
@@ -37,7 +50,7 @@ export function fakeSkrynia() {
   }
 
   function authorized(entry, headers) {
-    if (entry.capabilityHash === null) return true;
+    if (entry.capabilityHash == null) return true;
     return capabilityHash(headers.get('X-Skrynia-Capability') ?? '') === entry.capabilityHash;
   }
 
@@ -49,6 +62,10 @@ export function fakeSkrynia() {
     capability,
     objects,
     requests,
+    programId: grant.programId,
+    get grantToken() { return grant.token; },
+    get grantOptions() { return grant.options; },
+    setToken: (value) => grant.setToken(value),
     get signed() { return boardEntry()?.value ?? null; },
     set signed(value) {
       if (value === null) {
@@ -83,6 +100,8 @@ export function fakeSkrynia() {
     },
     clearRequests() { requests.length = 0; },
     async fetch(url, init = {}) {
+      const handled = await grant.handle(url, init);
+      if (handled !== null) return handled;
       const method = init.method ?? 'GET';
       const key = keyOf(url);
       const body = init.body === undefined ? null : JSON.parse(String(init.body));

@@ -446,7 +446,7 @@ const advisory = [...readByBuild].filter((f) => !bundled.has(f)).sort();
 console.log(`web-deploy trigger check`);
 console.log(`  workflow      : ${workflowPath}`);
 console.log(`  push branches : ${trigger.branches ?? '(none)'}`);
-console.log(`  paths filter  : ${trigger.paths === null ? '(none - deploys on every matching push)' : trigger.paths.join(', ')}`);
+console.log(`  paths filter  : ${trigger.paths === null ? '(none - qualifies on every matching push)' : trigger.paths.join(', ')}`);
 console.log(`  traced bundle inputs: ${required.length}`);
 
 const pins = builderPins(readWorkflow());
@@ -454,7 +454,7 @@ if (pins.length) {
   for (const pin of pins) {
     console.log(`  WARNING: builder image pin \`${pin}\` is build input but is not a repository file.`);
     console.log(`           No paths filter can cover a change to it; only a new commit that edits`);
-    console.log(`           ${workflowPath} (which is covered) or a manual workflow_dispatch redeploy does.`);
+    console.log(`           ${workflowPath} (which is covered) triggers a new qualification; it does not publish.`);
     console.log(`           Mitigation: pin by digest so the tag cannot move silently.`);
   }
 }

@@ -9,6 +9,7 @@ import {
   credentialTrustAnchor,
   verifyBoardCredential,
   type BoardCredential,
+  type GrantAccess,
 } from './credential.js';
 import { emptyBoard, parseBoard, type Board, type BoardIssue, type IssueState } from './model.js';
 import {
@@ -46,18 +47,22 @@ export class SignedBoardStoreError extends Error {
   readonly status: number | null;
   /** The Skrynia HTTP method this request used, when it reached a response. */
   readonly method: string | null;
+  /** The stable grant error name, when this came from a definitive grant refusal. */
+  readonly code: string | null;
 
-  constructor(message: string, options: { cause?: unknown; status?: number; method?: string } = {}) {
+  constructor(message: string, options: { cause?: unknown; status?: number; method?: string; code?: string } = {}) {
     super(message, { cause: options.cause });
     this.status = options.status ?? null;
     this.method = options.method ?? null;
+    this.code = options.code ?? null;
   }
 }
 
 function fromShardedError(error: ShardedBoardStoreError): SignedBoardStoreError {
-  const options: { cause: unknown; status?: number; method?: string } = { cause: error };
+  const options: { cause: unknown; status?: number; method?: string; code?: string } = { cause: error };
   if (error.status !== null) options.status = error.status;
   if (error.method !== null) options.method = error.method;
+  if (error.code !== null) options.code = error.code;
   return new SignedBoardStoreError(error.message, options);
 }
 
@@ -75,12 +80,27 @@ export class BoardDeletedError extends SignedBoardStoreError {
   }
 }
 
+/**
+ * Storage-access configuration for the grant transport.
+ *
+ * `programId` is public routing. `grantToken` and `addressSecret` are secrets:
+ * the token authorizes writes, the address secret names shard addresses. A
+ * normal board operation reads all three from its credential; these options
+ * exist for the bootstrap (`initialize`) and for public reads that happen
+ * before a credential is adopted.
+ */
+export interface GrantStoreConfig extends Partial<GrantAccess> {
+  endpoint?: string;
+  addressSecret?: string;
+}
+
 export interface SignedBoardStoreOptions {
   fetch?: typeof fetch;
   baseUrl?: string;
   maxAttempts?: number;
   now?: () => Date;
   newId?: () => string;
+  grant?: GrantStoreConfig;
 }
 
 export interface StoredSignedBoard {
@@ -132,24 +152,26 @@ function boardTimestampFloor(board: Board): string | undefined {
   return new Date(Math.max(...millis)).toISOString();
 }
 
+function randomAddressSecret(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export class SignedBoardStore {
-  private readonly fetcher: typeof fetch;
-  private readonly url: string;
   private readonly maxAttempts: number;
   private readonly now: () => Date;
   private readonly newId: () => string;
+  private readonly optionsGrant: GrantStoreConfig | undefined;
   private readonly sharded: ShardedBoardStore;
 
   constructor(options: SignedBoardStoreOptions = {}) {
     if (options.maxAttempts !== undefined && options.maxAttempts < 1) {
       throw new RangeError('maxAttempts must be positive');
     }
-    const baseUrl = (options.baseUrl ?? '/_skrynia').replace(/\/$/, '');
-    this.fetcher = options.fetch ?? fetch.bind(globalThis);
-    this.url = `${baseUrl}/store/${encodeURIComponent(ANTONINA_NAMESPACE)}/${encodeURIComponent(SIGNED_BOARD_KEY)}`;
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.now = options.now ?? (() => new Date());
     this.newId = options.newId ?? defaultId;
+    this.optionsGrant = options.grant;
     this.sharded = new ShardedBoardStore(options);
   }
 
@@ -214,31 +236,40 @@ export class SignedBoardStore {
     anchor: BoardTrustAnchor,
     previouslyAcceptedHead?: string | null,
   ): Promise<StoredSignedBoard | null> {
-    const response = await this.fetcher(this.url, { cache: 'no-store' });
-    if (response.status === 404) return null;
-    if (response.status !== 200) throw this.httpError('GET', SIGNED_BOARD_KEY, response);
-    const etag = response.headers.get('ETag');
-    if (!etag) throw new SignedBoardStoreError('Skrynia GET antonina/board-v2 returned no ETag');
-    const value = await this.parseJson(response, 'Skrynia GET antonina/board-v2');
+    const stored = await this.sharded.readPublicJson(SIGNED_BOARD_KEY);
+    if (stored === null) return null;
     if (await this.sharded.readPointer() !== null) {
       throw new SignedBoardStoreError('Antonina materialized board requires its board credential');
     }
     const state = await verifyAndReplayOperationLog(
-      value,
+      stored.value,
       anchor,
       previouslyAcceptedHead === undefined ? {} : { previouslyAcceptedHead },
     );
-    return { log: value as BoardOperationLog, state, etag };
+    return { log: stored.value as BoardOperationLog, state, etag: stored.etag };
   }
 
-  async signedBoardExists(): Promise<boolean> {
-    const response = await this.fetcher(this.url, { cache: 'no-store' });
-    if (response.status === 404) return false;
-    if (response.status === 200) return true;
-    throw this.httpError('GET', SIGNED_BOARD_KEY, response);
+  async signedBoardExists(programId?: string): Promise<boolean> {
+    return await this.sharded.readPublicJson(SIGNED_BOARD_KEY, programId) !== null;
   }
 
-  async initialize(initialBoard: Board = emptyBoard()): Promise<InitializeSignedBoardResult> {
+  /** Adopts the program ID of a credential this store just created. */
+  adoptGrantProgramId(programId: string): void {
+    this.sharded.adoptProgramId(programId);
+  }
+
+  async initialize(
+    initialBoard: Board = emptyBoard(),
+    grant: GrantStoreConfig | undefined = this.optionsGrant,
+  ): Promise<InitializeSignedBoardResult> {
+    const programId = grant?.programId;
+    const grantToken = grant?.grantToken;
+    if (programId === undefined || grantToken === undefined) {
+      throw new SignedBoardStoreError(
+        'Antonina board initialization needs the grant program ID and the shared grant token',
+      );
+    }
+    const addressSecret = grant?.addressSecret ?? randomAddressSecret();
     const board = parseBoard(initialBoard);
     const root = await generateSigningKey();
     const boardId = this.newId();
@@ -268,9 +299,9 @@ export class SignedBoardStore {
       migration: unMigratedBoardReport(),
     };
 
-    // The capability has to come from Skrynia before shard locators can be
-    // derived from it. Create only a tiny bootstrap record here; no operation
-    // log is created or replayed for a new board.
+    // The grant has to exist before anything can be written. Create only a
+    // tiny bootstrap record here; no operation log is created or replayed for
+    // a new board.
     const bootstrap = {
       schemaVersion: 3,
       format: 'materializing-snapshots',
@@ -278,37 +309,28 @@ export class SignedBoardStore {
       rootKeyId: anchor.rootKeyId,
       head,
     };
-    const response = await this.fetcher(this.url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Skrynia-Mode': 'capability-write',
-      },
-      body: JSON.stringify(bootstrap),
-    });
-    if (response.status === 409) {
-      throw new SignedBoardStoreError('Antonina board already exists; refusing to replace its trust root');
+    try {
+      await this.sharded.createPublicJson(
+        SIGNED_BOARD_KEY,
+        bootstrap,
+        programId,
+        grantToken,
+      );
+    } catch (error) {
+      if (error instanceof ShardedBoardStoreError && error.code === 'object_exists') {
+        throw new SignedBoardStoreError('Antonina board already exists; refusing to replace its trust root');
+      }
+      if (error instanceof ShardedBoardStoreError) throw fromShardedError(error);
+      throw error;
     }
-    if (response.status !== 201) throw this.httpError('POST', SIGNED_BOARD_KEY, response);
+    const credential = await createBoardCredential(anchor, root, addressSecret, { programId, grantToken });
 
-    const created = await this.parseJson(response, 'Skrynia POST antonina/board-v2');
-    if (typeof created !== 'object' || created === null
-        || !('mode' in created) || !('capability' in created)
-        || created.mode !== 'capability-write'
-        || typeof created.capability !== 'string') {
-      throw new SignedBoardStoreError('Skrynia did not return the storage capability for Antonina board-v2');
-    }
-    const credential = await createBoardCredential(anchor, root, created.capability);
+    // Read the bootstrap once to obtain the digest CAS token that atomically
+    // replaces it with the final materialized pointer.
+    const current = await this.sharded.readPublicJson(SIGNED_BOARD_KEY, programId);
+    if (current === null) throw new SignedBoardStoreError('Antonina board bootstrap disappeared');
 
-    // POST does not guarantee an ETag in the response, so read the bootstrap
-    // once to obtain the CAS token that atomically replaces it with the final
-    // materialized pointer.
-    const current = await this.fetcher(this.url, { cache: 'no-store' });
-    if (current.status !== 200) throw this.httpError('GET', SIGNED_BOARD_KEY, current);
-    const etag = current.headers.get('ETag');
-    if (!etag) throw new SignedBoardStoreError('Skrynia GET antonina/board-v2 returned no ETag');
-
-    const materialized = await this.sharded.migrate({ log: null, state, etag }, credential);
+    const materialized = await this.sharded.migrate({ log: null, state, etag: current.etag }, credential);
     return { ...materialized, credential };
   }
 
@@ -568,20 +590,5 @@ export class SignedBoardStore {
       if (error instanceof ShardedBoardStoreError) throw fromShardedError(error);
       throw error;
     }
-  }
-
-  private async parseJson(response: Response, context: string): Promise<unknown> {
-    try {
-      return await response.json();
-    } catch (error) {
-      throw new SignedBoardStoreError(`${context} returned invalid JSON`, { cause: error });
-    }
-  }
-
-  private httpError(method: string, key: string, response: Response): SignedBoardStoreError {
-    return new SignedBoardStoreError(
-      `Skrynia ${method} ${ANTONINA_NAMESPACE}/${key} failed (${response.status})`,
-      { status: response.status, method },
-    );
   }
 }

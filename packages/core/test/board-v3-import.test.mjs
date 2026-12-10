@@ -50,6 +50,7 @@ function legacyServer() {
   let id = 0;
   const store = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date(Date.UTC(2026, 8, 29, 12, 0, (tick += 1) * 60)),
     newId: () => `import-test-${++id}`,
   });
@@ -75,7 +76,7 @@ async function withLegacyBoard(run) {
     }],
   });
   const credential = bootstrap.credential;
-  const fixture = buildLegacyBoard(credential.storageCapability, {
+  const fixture = buildLegacyBoard(credential.addressSecret, {
     boardId: credential.boardId,
     rootKeyId: credential.rootKeyId,
   });
@@ -329,7 +330,7 @@ async function keyOf(server, credential, ref) {
   void value;
   const { createHash } = await import('node:crypto');
   const digest = createHash('sha256')
-    .update(credential.storageCapability + ':' + ref)
+    .update(credential.addressSecret + ':' + ref)
     .digest('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
@@ -340,7 +341,7 @@ async function keyOf(server, credential, ref) {
 async function resolveRef(server, credential, ref) {
   const { createHash } = await import('node:crypto');
   const digest = createHash('sha256')
-    .update(credential.storageCapability + ':' + ref)
+    .update(credential.addressSecret + ':' + ref)
     .digest('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')

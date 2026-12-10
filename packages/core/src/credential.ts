@@ -9,11 +9,31 @@ import {
 } from './canonical.js';
 import type { BoardTrustAnchor, VerifiedAuthority, VerifiedBoardState } from './operations.js';
 
-export const BOARD_CREDENTIAL_SCHEMA_VERSION = 1 as const;
+export const BOARD_CREDENTIAL_SCHEMA_VERSION = 2 as const;
 export const BOARD_CREDENTIAL_STORAGE_KEY = 'antonina:board-v2:credential';
 export const BOARD_TRUST_STORAGE_KEY = 'antonina:board-v2:trust';
 export const BOARD_HEAD_STORAGE_KEY = 'antonina:board-v2:accepted-head';
 
+/**
+ * The one board credential, schema version 2.
+ *
+ * Version 1 carried a single `storageCapability` that did two unrelated jobs:
+ * it named the shard addresses (a secret derivation input) and it authorized
+ * writes (an opaque storage authority). The grant transport separates them:
+ *
+ *  - `addressSecret` is the per-board secret every shard locator is derived
+ *    from. It is never sent to storage. Its value is unchanged from version 1
+ *    for an existing board, which is what keeps that board's shard addresses
+ *    resolvable after migration.
+ *  - `grantToken` is the opaque shared grant user token. It is the write
+ *    authority, it is sent only in create/modify/delete headers, and no read
+ *    path or address derivation ever uses it.
+ *  - `programId` is the public 32-byte grant program ID. It is routing only:
+ *    possessing it grants nothing.
+ *
+ * The board's signing identity and trust anchor are unchanged and still mean
+ * exactly what they meant in version 1.
+ */
 export interface BoardCredential {
   schemaVersion: typeof BOARD_CREDENTIAL_SCHEMA_VERSION;
   boardId: string;
@@ -22,7 +42,12 @@ export interface BoardCredential {
   keyId: string;
   publicKey: string;
   privateKey: string;
-  storageCapability: string;
+  /** Secret input to shard address derivation; never sent to storage. */
+  addressSecret: string;
+  /** Public grant program ID; routing only, never authority. */
+  programId: string;
+  /** Opaque shared grant user token; the write authority. */
+  grantToken: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -47,8 +72,21 @@ function isBase64Url(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
 }
 
-function isStorageCapability(value: unknown): value is string {
+function isAddressSecret(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value);
+}
+
+function isProgramId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value);
+}
+
+/**
+ * A grant token is opaque: this checks only that one was configured. It
+ * deliberately does not parse a shape, prefix or length out of it, because the
+ * grant service is the only authority on what its tokens look like.
+ */
+function isGrantToken(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 4096;
 }
 
 export function parseBoardTrustAnchor(value: unknown): BoardTrustAnchor {
@@ -83,7 +121,9 @@ export function parseBoardCredential(value: unknown): BoardCredential {
         'keyId',
         'publicKey',
         'privateKey',
-        'storageCapability',
+        'addressSecret',
+        'programId',
+        'grantToken',
       ])
       || value.schemaVersion !== BOARD_CREDENTIAL_SCHEMA_VERSION
       || !isText(value.boardId)
@@ -92,7 +132,9 @@ export function parseBoardCredential(value: unknown): BoardCredential {
       || !isKeyId(value.keyId)
       || !isBase64Url(value.publicKey)
       || !isBase64Url(value.privateKey)
-      || !isStorageCapability(value.storageCapability)) {
+      || !isAddressSecret(value.addressSecret)
+      || !isProgramId(value.programId)
+      || !isGrantToken(value.grantToken)) {
     throw new Error('Antonina board credential is malformed');
   }
   return {
@@ -103,7 +145,9 @@ export function parseBoardCredential(value: unknown): BoardCredential {
     keyId: value.keyId,
     publicKey: value.publicKey,
     privateKey: value.privateKey,
-    storageCapability: value.storageCapability.toLowerCase(),
+    addressSecret: value.addressSecret.toLowerCase(),
+    programId: value.programId.toLowerCase(),
+    grantToken: value.grantToken,
   };
 }
 
@@ -193,10 +237,17 @@ export async function resolveCredentialAuthority(
   return lookupCredentialAuthority(verification.verified, state);
 }
 
+/** The two storage-access values a credential needs beyond its address secret. */
+export interface GrantAccess {
+  programId: string;
+  grantToken: string;
+}
+
 export async function createBoardCredential(
   anchor: BoardTrustAnchor,
   signingKey: SigningKeyPair,
-  storageCapability: string,
+  addressSecret: string,
+  grant: GrantAccess,
 ): Promise<BoardCredential> {
   return verifyBoardCredential({
     schemaVersion: BOARD_CREDENTIAL_SCHEMA_VERSION,
@@ -206,7 +257,9 @@ export async function createBoardCredential(
     keyId: signingKey.keyId,
     publicKey: signingKey.publicKey,
     privateKey: signingKey.privateKey,
-    storageCapability,
+    addressSecret,
+    programId: grant.programId,
+    grantToken: grant.grantToken,
   });
 }
 

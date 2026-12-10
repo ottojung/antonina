@@ -4,7 +4,7 @@ import {BoardApi} from '../dist/api.js';
 import {fakeSkrynia} from './fake-skrynia.mjs';
 test('random opaque IDs survive all basic board operations and reload',async()=>{
  const server=fakeSkrynia();
- const mk=(opts={})=>new BoardApi({fetch:server.fetch.bind(server),...opts});
+ const mk=(opts={})=>new BoardApi({fetch:server.fetch.bind(server),grant:server.grantOptions,...opts});
  const client=mk();
  const init=await client.initialize();
  const a=await client.createIssue('A');

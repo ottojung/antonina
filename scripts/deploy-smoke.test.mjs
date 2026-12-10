@@ -49,7 +49,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, dirname, join, normalize, resolve } from 'node:path';
@@ -64,7 +64,9 @@ import {
 } from './deploy-smoke.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const webDist = join(repoRoot, 'web', 'dist');
+// CI points this at the artifact `make build` produced (`build/`); a local
+// run uses the ordinary web build output.
+const webDist = process.env.ANTONINA_WEB_DIST ?? join(repoRoot, 'web', 'dist');
 const probeScript = join(repoRoot, 'scripts', 'deploy-smoke.mjs');
 const APP_PATH = '/a/antonina/';
 
@@ -536,115 +538,20 @@ test('the deploy workflow provisions a browser for the probe, the way ci.yml doe
   );
 });
 
-test('the deploy step reports a probe that could not run differently from a board that could not be read', () => {
-  // Executed, not read. The whole point of the review's Error 1 is that the
-  // wrong wording is *invisible* in a reading of the workflow — it looks
-  // deliberate — and the only thing that catches it is running the step's own
-  // shell with a probe that exits 2 and reading the summary it wrote.
-  const summary = runDeploySmokeStep({ probeExit: 2 });
-  assert.equal(summary.status, 2, `expected the step to fail with the probe's status\n${summary.stdout}${summary.stderr}`);
-  assert.match(summary.step, /could not run/i, 'an exit 2 is not reported as a probe that could not run');
-  assert.doesNotMatch(
-    summary.step,
-    /the board could not be read/,
-    'an exit 2 is reported as an unreadable board, which is the misdiagnosis the probe exists to prevent',
-  );
-
-  const broken = runDeploySmokeStep({ probeExit: 1 });
-  assert.equal(broken.status, 1);
-  assert.match(broken.step, /the board could not be read/, 'an exit 1 is not reported as an unreadable board');
-  assert.doesNotMatch(
-    broken.step,
-    /could not run/i,
-    'an exit 1 is reported as a probe that could not run, so a real board failure would be blamed on the runner',
-  );
-
-  // And the pass path still says what the probe said, with no verdict invented.
-  const healthy = runDeploySmokeStep({ probeExit: 0 });
-  assert.equal(healthy.status, 0);
-  assert.doesNotMatch(healthy.step, /FAILED/);
-  assert.match(healthy.step, /probe: loaded/, 'the pass path drops the probe output it is given');
-});
-
-/**
- * The `run:` body of the deploy workflow's Smoke test step, as shell source.
- *
- * Read out of the YAML rather than kept as a copy, so the test cannot pass
- * against a step the workflow no longer has. The block scalar is located by its
- * `- name: Smoke test` marker and its `run: |` header, and ends at the first
- * line that is not indented further than the header — which is the next key of
- * the same step or the next step.
- */
-function deploySmokeStepScript() {
+test('the qualification workflow smokes the built artifact and never publishes', () => {
   const yaml = readFileSync(join(repoRoot, '.github', 'workflows', 'web-deploy.yml'), 'utf8');
-  const name = yaml.search(/^ {6}- name: Smoke test$/m);
-  assert.notEqual(name, -1, '.github/workflows/web-deploy.yml has no "Smoke test" step');
-  const header = yaml.indexOf('run: |', name);
-  assert.notEqual(header, -1, 'the Smoke test step has no `run: |` body');
-  const rest = yaml.slice(header + 'run: |'.length).replace(/^\n/, '');
-  const lines = rest.split('\n');
-  const body = [];
-  for (const line of lines) {
-    if (line.trim() === '') { body.push(''); continue; }
-    if (!/^\s/.test(line)) break;
-    body.push(line);
-  }
-  while (body.length > 0 && body[body.length - 1] === '') body.pop();
-  const indent = Math.min(...body.filter((line) => line !== '').map((line) => line.length - line.trimStart().length));
-  assert.ok(Number.isFinite(indent) && indent > 0, 'could not determine the Smoke test step indentation');
-  return body.map((line) => (line === '' ? '' : line.slice(indent))).join('\n');
-}
-
-/**
- * Runs the deploy step's own shell, with a fake `node` standing in for the
- * probe and a fake `curl`, and returns its exit status, output and the
- * `$GITHUB_STEP_SUMMARY` it wrote.
- *
- * This is what makes the deploy wiring observable. Reading the workflow tells
- * you what it says; this tells you what an operator is shown, which is the
- * thing the review's Error 1 was actually about.
- */
-function runDeploySmokeStep({ probeExit }) {
-  const dir = mkdtempSync(join(tmpdir(), 'antonina-deploy-step-'));
-  try {
-    const bin = join(dir, 'bin');
-    mkdirSync(bin);
-    const summaryPath = join(dir, 'summary.md');
-    // The step calls `node scripts/deploy-smoke.mjs ...`; this is the only `node`
-    // it will find, so the step's own logic runs against a chosen status.
-    writeFileSync(join(bin, 'node'), `#!/bin/sh
-echo "probe: loaded ${probeExit === 0 ? 'https://vau.place/a/antonina/' : ''}"
-echo "probe: the application said something" >&2
-exit ${probeExit}
-`);
-    writeFileSync(join(bin, 'curl'), '#!/bin/sh\nexit 0\n');
-    chmodSync(join(bin, 'node'), 0o755);
-    chmodSync(join(bin, 'curl'), 0o755);
-    const script = deploySmokeStepScript();
-    const scriptPath = join(dir, 'step.sh');
-    writeFileSync(scriptPath, script);
-    const run = spawnSync('bash', [scriptPath], {
-      encoding: 'utf8',
-      env: {
-        PATH: `${bin}:${process.env.PATH}`,
-        HOME: dir,
-        GITHUB_STEP_SUMMARY: summaryPath,
-        // The step's own guard, satisfied, so the run reaches the probe rather
-        // than failing on its inputs and proving nothing about the branching.
-        ANTONINA_BOARD_TRUST_ANCHOR: '{"boardId":"b","rootKeyId":"ed25519:' + 'A'.repeat(43) + '","rootPublicKey":"B"}',
-        ANTONINA_BOARD_CREDENTIAL: '{"boardId":"b","privateKey":"B"}',
-      },
-    });
-    return {
-      status: run.status,
-      stdout: run.stdout ?? '',
-      stderr: run.stderr ?? '',
-      step: existsSync(summaryPath) ? readFileSync(summaryPath, 'utf8') : '',
-    };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
+  // The smoke is the synthetic suite, run against the exact artifact the build
+  // step produced rather than a second build.
+  assert.match(yaml, /^        run: npm run test:deploy-smoke$/m);
+  assert.match(yaml, /ANTONINA_WEB_DIST: \$\{\{ github\.workspace \}\}\/build/);
+  // The retired publication path is gone, not disabled by a flag: no deploy
+  // action, no production credential, no old namespace endpoint, no live probe.
+  assert.doesNotMatch(yaml, /ottojung\/Skrynia\/action\/deploy/);
+  assert.doesNotMatch(yaml, /\$\{\{ secrets\./);
+  assert.doesNotMatch(yaml, /vau\.place\/_skrynia/);
+  assert.doesNotMatch(yaml, /curl/);
+  assert.doesNotMatch(yaml, /^      - name: Deploy$/m);
+});
 
 // The three browser cases share one set of fixtures, and only they need them:
 // the timeout, spawn-failure and classification cases below run with no browser

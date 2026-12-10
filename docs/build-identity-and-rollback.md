@@ -10,7 +10,7 @@ version-and-commit pair by hand.
 
 ## Current operational verification (issue #320, observed 2026-10-20)
 
-At the successful issue-320 deployment, `main`, both installed CLIs, and the public board reported commit `db67f89ffbca967235be45039152f762e7d46394` (CLI 0.1.2, web 0.1.0). **These are dated observations, not permanently pinned current-version values**: always query each host and `https://vau.place/a/antonina/version.json` when deploying or troubleshooting.
+At the successful issue-320 deployment, `main`, both installed CLIs, and the public board reported commit `db67f89ffbca967235be45039152f762e7d46394` (CLI 0.1.2, web 0.1.0). **These are dated observations, not permanently pinned current-version values**: query each host for the CLI, and read `version.json` from the built or manually published web bundle when verifying a web artifact.
 
 One actual deployment trap was found on `marceline-dev`: the older executable `~/.openclaw/tools/node-v24.21.0/bin/antonina` was earlier on one shell's `PATH` than the newly installed `~/.local/bin/antonina`. Thus a successful install and a correct `~/.local/bin/antonina --version` did **not** guarantee that a bare `antonina` invoked the new build. Before calling a deployment healthy, run:
 
@@ -57,11 +57,7 @@ revision="$(antonina --version --json | node -pe 'JSON.parse(require("fs").readF
 
 ### The web UI
 
-Two places, both readable without a build of this repository:
-
-```sh
-curl -s https://vau.place/a/antonina/version.json
-```
+The built bundle carries its identity in `version.json`. After manual publication, read that object back through the ordinary grant procedure in `docs/web-publication.md`:
 
 ```json
 {
@@ -82,7 +78,8 @@ visible in devtools or in a diagnostics screenshot:
 <meta name="antonina:build" content="0.1.0+079a5cc91776">
 ```
 
-`version.json` is the rollback-relevant one. The meta tag is for correlating a
+In the built artifact, `version.json` is the identity to record before manual
+publication and to read back after it. The meta tag is for correlating a
 screenshot with a revision; it carries the short commit only.
 
 The CLI and the web report their own package's version and a shared commit. At
@@ -109,8 +106,14 @@ The build also records the exact output of `git describe` and the source
 commit time. These require tag ancestry and a commit object, not just the hash.
 `.github/workflows/web-deploy.yml` therefore checks out full history and tags
 (`fetch-depth: 0`), verifies `git describe` and `git show`, and passes the
-revision into its builder container as `ANTONINA_BUILD_COMMIT`. Skrynia's deploy
-service performs its own full clone before running the same builder remotely.
+revision to the locked Node build as `ANTONINA_BUILD_COMMIT`. As a derived
+safety decision in this candidate, that workflow is build-only so merging
+`main` cannot automatically publish through the retired endpoint/action or
+perform an unapproved live cutover. The direct user instruction was to create
+PRs and merge more often while avoiding legacy compatibility; it was not itself
+an instruction to disable automatic publication. Publication is therefore an
+explicit manual operator step through the ordinary grant admin/CLI, documented
+in `docs/web-publication.md`.
 
 When building outside a full Git checkout, supply all three provenance values:
 `ANTONINA_BUILD_COMMIT`, `ANTONINA_BUILD_DESCRIBE`, and
@@ -135,8 +138,9 @@ ANTONINA_BUILD_COMMIT="$(git rev-parse HEAD)" npm run build
 
 ## Rollback
 
-Two deployments, two procedures. In both, the target is chosen by **commit**,
-never by version string: a version can be re-tagged, a commit cannot.
+The CLI and web have different rollback procedures. In both, the target is
+chosen by **commit**, never by version string: a version can be re-tagged, a
+commit cannot.
 
 ### Historical rollback example for issue #76 (not the current deployment)
 
@@ -208,67 +212,26 @@ git -C /path/to/antonina checkout -
 
 ### Rolling back the web
 
-The web bundle is deployed to the Skrynia namespace `antonina` at
-`https://vau.place/_skrynia` by `.github/workflows/web-deploy.yml`. The deploy
-step is `ottojung/Skrynia/action/deploy` with `subdir: .`, and it deploys
-whatever is in the working tree at the workflow's commit.
-
-**Identify the current deployment first.** This is the step the 0.1.0 → 0.1.1
-incident had to reconstruct, and after this issue it is one request:
-
-```sh
-curl -s https://vau.place/a/antonina/version.json
-```
-
-If that file is absent, the running deployment predates this change and its
-revision **cannot** be determined from the namespace's served content. It then
-has to come from the namespace's own revision history: the Skrynia namespace's
-list of deployed revisions, compared against `git log origin/main` to find the
-commit matching the deployment timestamp. That depends on the namespace retaining
-its revision history; it is a property of Skrynia, not of this repository, and it
-is the reason the deployed `version.json` exists. Do not assume it is available.
-
-**Then redeploy the target commit.** The deploy workflow triggers on a push to
-`main`; a `workflow_dispatch` on the workflow file redeploys whatever commit the
-workflow run is checked out at. To return to a specific revision, check that
-revision out in a local clone, run `make build` to produce the bundle, and
-confirm the bundle identifies itself before it is deployed:
+Build the target commit and confirm the bundle identifies itself before manual
+publication:
 
 ```sh
 git clone /path/to/antonina /tmp/rollback
-git -C /tmp/rollback checkout --detach 65caa73
+git -C /tmp/rollback checkout --detach <COMMIT>
 make -C /tmp/rollback build
-cat /tmp/rollback/build/version.json    # must name 65caa735bbf00fab3acf092784d93e86fcc45280
+cat /tmp/rollback/build/version.json    # must name <COMMIT>
 ```
 
-Then dispatch the deploy workflow at that commit through GitHub, or hand the
-built `build/` directory to the Skrynia deploy action with the same inputs the
-workflow uses (`namespace: antonina`, `subdir: .`,
-`builder: ghcr.io/ottojung/skrynia-builder:1.0.0-122-g9829feb`). Deploying a
-tarball of `build/` directly bypasses the build the workflow would have run, so
-prefer dispatching the workflow.
-
-Finally, verify the rollback landed:
-
-```sh
-curl -s https://vau.place/a/antonina/version.json
-# must print the rolled-back commit
-```
-
-`docs/build-identity-and-rollback.md` records the revision in the deployed
-artifact, so a completed rollback is observable without any further repository
-work. If this check does not print the target commit, the rollback did not
-happen, whatever the deploy step reported.
+Then publish that exact bundle with the manual ordinary-grant procedure in
+`docs/web-publication.md`, read its `version.json` back through the grant, and
+confirm it names `<COMMIT>` before switching routing. The qualification
+workflow does not publish the rollback.
 
 ### Known limits of this procedure
 
-- There is no `gh` on the development host, so the dispatch step in the web
-  rollback has not been executed here. The build-and-inspect half has; see the
-  commit message for what was run.
-- The previous known-good web deployment is identified by commit from the
-  namespace's revision history when `version.json` is absent. That history is
-  Skrynia's to retain or lose, and nothing in this repository can make it exist
-  for deployments that predate this change.
-- Neither rollback is a release-management system. There are no channels, no
-  promotion, and no artifact store; a rollback is a rebuild at a named commit
+- The CLI rollback is not a release-management system. There are no channels,
+  no promotion, and no artifact store; a rollback is a rebuild at a named commit
   plus a check that the identity came back.
+- Web rollback requires the same owner-approved manual publication and routing
+  decision as ordinary publication; building the target commit alone does not
+  change the served bundle.

@@ -49,6 +49,7 @@ function fakeSkrynia() {
   const capability = 'a'.repeat(64);
   const objects = new Map<string, Entry>();
   const grant = grantTestDouble(objects);
+  const legacyRequests: string[] = [];
 
   const keyOf = (input: string | URL | Request) => {
     const parts = String(input).split('/');
@@ -64,6 +65,7 @@ function fakeSkrynia() {
     grantToken: grant.grantToken,
     grantOptions: grant.options,
     requests: grant.requests,
+    legacyRequests,
     get signed(): unknown { return boardEntry()?.value ?? null; },
     set signed(value: unknown) {
       if (value === null) {
@@ -79,6 +81,7 @@ function fakeSkrynia() {
       });
     },
     async fetch(input: string | URL | Request, init: RequestInit = {}) {
+      if (!(init.body instanceof Uint8Array)) legacyRequests.push(String(input));
       const handled = await grant.handle(input, init);
       if (handled !== null) return handled;
       const method = init.method ?? 'GET';
@@ -257,6 +260,26 @@ describe('browser board session', () => {
     await reader.enableEditing(serializeBoardCredential(initialized.credential));
     const state = await reader.readState();
     expect(state?.board.issues).toEqual([]);
+  });
+
+  it('adopts a pasted credential\'s grant routing when the session started without one', async () => {
+    const { server, initialized } = await initializedBoard();
+    const storage = memoryStorage();
+    // A fresh browser session: nothing stored, and no grant transport supplied.
+    // The pasted credential is the only source of the public program ID.
+    const fresh = new BrowserBoardSession(storage, {
+      fetch: (input, init) => server.fetch(String(input), init),
+      now: () => new Date(STAMP),
+    });
+    expect(fresh.hasCredential()).toBe(false);
+
+    const access = await fresh.enableEditing(serializeBoardCredential(initialized.credential));
+
+    expect(access.canEdit).toBe(true);
+    await expect(fresh.readState()).resolves.not.toBeNull();
+    // The adopted credential drives the grant wire only: no request used the
+    // retired namespace transport.
+    expect(server.legacyRequests).toEqual([]);
   });
 
   it('a trust anchor alone never grants read-only access', async () => {

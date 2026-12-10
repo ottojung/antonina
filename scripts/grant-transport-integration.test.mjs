@@ -35,6 +35,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { BoardApi } from '../packages/core/dist/api.js';
+import { createBoardCredential } from '../packages/core/dist/credential.js';
 import { GrantClient, decodeGrantFrame, encodeGrantFrame } from '../packages/core/dist/grant.js';
 
 const kit = process.env.ANTONINA_GRANT_KIT;
@@ -186,18 +187,20 @@ test('the ordinary grant client drives a seeded synthetic board on the compiled 
     // 5. The new client, with the SAME board identity and address secret and the
     //    new grant write token: this is the transport replacement, not a
     //    re-materialization.
-    const credential = {
-      schemaVersion: 2,
-      boardId: oldCredential.boardId,
-      rootKeyId: oldCredential.rootKeyId,
-      rootPublicKey: oldCredential.rootPublicKey,
-      keyId: oldCredential.keyId,
-      publicKey: oldCredential.publicKey,
-      privateKey: oldCredential.privateKey,
+    const credential = await createBoardCredential(
+      {
+        boardId: oldCredential.boardId,
+        rootKeyId: oldCredential.rootKeyId,
+        rootPublicKey: oldCredential.rootPublicKey,
+      },
+      {
+        keyId: oldCredential.keyId,
+        publicKey: oldCredential.publicKey,
+        privateKey: oldCredential.privateKey,
+      },
       addressSecret,
-      programId,
-      grantToken,
-    };
+      { programId, grantToken },
+    );
     const api = new BoardApi({
       baseUrl: base,
       credential,

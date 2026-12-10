@@ -63,8 +63,9 @@ export function fakeSkrynia() {
     objects,
     requests,
     programId: grant.programId,
-    grantToken: grant.token,
-    grantOptions: grant.options,
+    get grantToken() { return grant.token; },
+    get grantOptions() { return grant.options; },
+    setToken: (value) => grant.setToken(value),
     get signed() { return boardEntry()?.value ?? null; },
     set signed(value) {
       if (value === null) {

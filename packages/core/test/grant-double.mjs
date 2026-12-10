@@ -56,16 +56,19 @@ export function grantDouble({
   objects,
   requests,
   programId = GRANT_PROGRAM_ID,
-  token = GRANT_TOKEN,
+  token: initialToken = GRANT_TOKEN,
   beforeMutation = null,
 }) {
   const bytesOf = (entry) => textEncoder.encode(JSON.stringify(entry.value));
   const shaOf = (entry) => digest(bytesOf(entry));
+  let token = initialToken;
 
   return {
     programId,
-    token,
-    options: { programId, grantToken: token },
+    get token() { return token; },
+    get options() { return { programId, grantToken: token }; },
+    /** Models the operator replacing the grant's user token. */
+    setToken(next) { token = next; },
 
     /**
      * Handles a grant request, or returns null when this is a legacy request.

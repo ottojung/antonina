@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fakeSkrynia } from '../../core/test/fake-skrynia.mjs';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -59,6 +60,36 @@ function client(server, options = {}) {
     newId: () => `cli-${++sequence}`,
     ...options,
   });
+}
+
+
+/**
+ * A real local HTTP endpoint around the in-memory grant double.
+ *
+ * The CLI's normal path builds its client from configuration and uses the
+ * global fetch, so an adoption test has to reach a real endpoint without
+ * replacing a global. This bridges only to the disposable double.
+ */
+async function grantHttpBridge(server) {
+  const http = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const reply = await server.fetch(`http://127.0.0.1${request.url}`, {
+      method: request.method,
+      headers: request.headers,
+      body: body.length === 0 ? undefined : new Uint8Array(body),
+    });
+    response.statusCode = reply.status;
+    reply.headers.forEach((value, name) => response.setHeader(name, value));
+    response.end(Buffer.from(await reply.arrayBuffer()));
+  });
+  await new Promise((resolve) => http.listen(0, '127.0.0.1', resolve));
+  const address = http.address();
+  return {
+    url: `http://127.0.0.1:${typeof address === 'object' && address !== null ? address.port : 0}`,
+    close: () => new Promise((resolve) => http.close(resolve)),
+  };
 }
 
 function memoryIo() {
@@ -235,6 +266,62 @@ test('a missing board fails closed for a client that holds a valid credential', 
   assert.equal(code, 1);
   assert.equal(err[0], 'antonina board: Antonina board does not exist; run: antonina board initialize to create it');
   assert.equal(server.signed, null);
+});
+
+test('board CLI adopts a v2 credential from its config files over the grant transport', async () => {
+  const server = fakeSkrynia();
+  const owner = client(server);
+  const initialized = await owner.initialize();
+  await owner.createIssue('Configured', 'read through the files');
+  const bridge = await grantHttpBridge(server);
+  const config = configDirectory({
+    'trust.json': serializeBoardTrustAnchor(initialized.trustAnchor),
+    'credential.json': serializeBoardCredential(initialized.credential),
+  });
+  try {
+    const capture = memoryIo();
+    const code = await runBoardCommand(['list', '--page', '1', '--json'], {
+      env: { ...config.env, [BOARD_BASE_URL_ENV]: bridge.url },
+      home: config.home,
+      io: capture.io,
+    });
+    assert.equal(code, 0, capture.err.join('\n'));
+    const listed = JSON.parse(capture.out[0]);
+    assert.equal(listed[0].title, 'Configured');
+    // The adopted credential drives the grant wire only: no request used the
+    // retired namespace transport.
+    assert.deepEqual(server.requests.filter((request) => !request.grant).map((request) => request.method), []);
+  } finally {
+    await bridge.close();
+    rmSync(config.root, { recursive: true, force: true });
+  }
+});
+
+test('board CLI refuses a v1 credential instead of falling back to it', async () => {
+  const server = fakeSkrynia();
+  const initialized = await client(server).initialize();
+  // The v1 shape, carrying the old one-field storage authority.
+  const v1 = {
+    schemaVersion: 1,
+    boardId: initialized.credential.boardId,
+    rootKeyId: initialized.credential.rootKeyId,
+    rootPublicKey: initialized.credential.rootPublicKey,
+    keyId: initialized.credential.keyId,
+    publicKey: initialized.credential.publicKey,
+    privateKey: initialized.credential.privateKey,
+    storageCapability: initialized.credential.addressSecret,
+  };
+  const config = configDirectory({
+    'trust.json': serializeBoardTrustAnchor(initialized.trustAnchor),
+    'credential.json': JSON.stringify(v1),
+  });
+  try {
+    const { code, err } = await run(['list', '--page', '1'], { env: config.env, home: config.home });
+    assert.equal(code, 1);
+    assert.match(err.join('\n'), /credential is malformed/);
+  } finally {
+    rmSync(config.root, { recursive: true, force: true });
+  }
 });
 
 test('board CLI reports an existing board instead of taking the trust root again', async () => {

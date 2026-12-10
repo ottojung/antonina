@@ -309,7 +309,13 @@ export class BoardApi {
     if (this.anchor !== null && !sameAnchor(this.anchor, anchor)) {
       throw new AntoninaApiError('Antonina credential does not match the trusted board root');
     }
-    if (this.grantProgramId !== null && credential.programId !== this.grantProgramId) {
+    if (this.grantProgramId === null) {
+      // A fresh client learns the public routing ID from the credential it
+      // adopts. Without this the credential verifies, but the public pointer
+      // read has no program to address.
+      this.grantProgramId = credential.programId;
+      this.store.adoptGrantProgramId(credential.programId);
+    } else if (credential.programId !== this.grantProgramId) {
       throw new AntoninaApiError('Antonina credential names a different grant program than this client is configured for');
     }
 

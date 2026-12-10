@@ -8,6 +8,7 @@ import {
   decodeGrantFrame,
   encodeGrantFrame,
 } from '../dist/grant.js';
+import { DEFAULT_BOARD_BASE_URL, SignedBoardStore } from '../dist/board-store.js';
 
 const PROGRAM = 'ab'.repeat(32);
 const TOKEN = 'opaque-grant-token';
@@ -205,4 +206,22 @@ test('an acknowledgement that does not describe the sent body is an unknown outc
     assert.equal(error.transport, true);
     return true;
   });
+});
+
+test('the grant endpoint is the board base URL with exactly one trailing slash', async () => {
+  // The current deployment forwards only POST to the exact /_skrynia/ route, so
+  // the default base URL and the join that turns it into the endpoint are both
+  // part of the transport contract rather than cosmetic string handling.
+  assert.equal(DEFAULT_BOARD_BASE_URL, 'https://vau.place/_skrynia');
+  const seen = [];
+  const store = new SignedBoardStore({
+    baseUrl: 'https://example.invalid/_skrynia/',
+    grant: { programId: PROGRAM },
+    fetch: async (url) => {
+      seen.push(String(url));
+      return new Response(encodeGrantFrame({ v: 1, ok: false, error: 'object_not_found' }), { status: 200 });
+    },
+  });
+  assert.equal(await store.signedBoardExists(), false);
+  assert.deepEqual(seen, ['https://example.invalid/_skrynia/']);
 });

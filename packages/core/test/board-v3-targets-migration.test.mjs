@@ -218,8 +218,8 @@ test('a populated v3 board opens through the store read path with nothing else l
 
   const server = fakeSkrynia();
   server.signed = signedV3;
-  const store = new SignedBoardStore({ fetch: server.fetch.bind(server) });
-  const credential = await createBoardCredential(anchor, ROOT_KEY, server.capability);
+  const store = new SignedBoardStore({ fetch: server.fetch.bind(server), grant: server.grantOptions });
+  const credential = await createBoardCredential(anchor, ROOT_KEY, server.capability, server.grantOptions);
 
   const before = canonicalJson(server.signed);
   const opened = await store.require(anchor);

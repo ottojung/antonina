@@ -28,6 +28,7 @@ import {
   type BoardKeyStorage,
 } from './api';
 import { readFeedPage, type FeedRead } from './ui-state';
+import { grantTestDouble } from './grant-test-double';
 
 const STAMP = '2026-09-25T12:00:00.000Z';
 
@@ -47,6 +48,7 @@ function fakeSkrynia() {
   };
   const capability = 'a'.repeat(64);
   const objects = new Map<string, Entry>();
+  const grant = grantTestDouble(objects);
 
   const keyOf = (input: string | URL | Request) => {
     const parts = String(input).split('/');
@@ -58,6 +60,10 @@ function fakeSkrynia() {
   return {
     capability,
     objects,
+    programId: grant.programId,
+    grantToken: grant.grantToken,
+    grantOptions: grant.options,
+    requests: grant.requests,
     get signed(): unknown { return boardEntry()?.value ?? null; },
     set signed(value: unknown) {
       if (value === null) {
@@ -73,6 +79,8 @@ function fakeSkrynia() {
       });
     },
     async fetch(input: string | URL | Request, init: RequestInit = {}) {
+      const handled = await grant.handle(input, init);
+      if (handled !== null) return handled;
       const method = init.method ?? 'GET';
       const key = keyOf(input);
       const current = objects.get(key);
@@ -138,6 +146,7 @@ function session(server: ReturnType<typeof fakeSkrynia>, storage: BoardKeyStorag
   let sequence = 0;
   return new BrowserBoardSession(storage, {
     fetch: (input, init) => server.fetch(String(input), init),
+    grant: server.grantOptions,
     now: () => new Date(STAMP),
     newId: () => `web-${++sequence}`,
   });
@@ -182,9 +191,11 @@ describe('browser board session', () => {
     const methods: Array<string | undefined> = [];
     const client = new BrowserBoardSession(memoryStorage(), {
       fetch: async (input, init) => {
-        methods.push(init?.method);
-        return server.fetch(String(input), init);
+        const response = await server.fetch(String(input), init);
+        methods.push(server.requests.at(-1)?.method ?? init?.method);
+        return response;
       },
+      grant: server.grantOptions,
     });
 
     await expect(client.readState()).resolves.toBeNull();
@@ -300,9 +311,11 @@ describe('browser board session', () => {
     const before = JSON.stringify(server.signed);
     const reopened = new BrowserBoardSession(storage, {
       fetch: async (input, init) => {
-        methods.push(init?.method);
-        return server.fetch(String(input), init);
+        const response = await server.fetch(String(input), init);
+        methods.push(server.requests.at(-1)?.method ?? init?.method);
+        return response;
       },
+      grant: server.grantOptions,
       now: () => new Date(STAMP),
     });
 
@@ -321,7 +334,7 @@ describe('browser board session', () => {
     const owner = session(server);
     const initialized = await owner.initialize();
     const other = session(server);
-    const stale = { ...initialized.credential, storageCapability: 'b'.repeat(64) };
+    const stale = { ...initialized.credential, addressSecret: 'b'.repeat(64) };
 
     await expect(other.enableEditing(serializeBoardCredential(stale))).rejects.toThrow('board key');
     expect(other.api.hasWriteAccess()).toBe(false);
@@ -614,6 +627,7 @@ describe('the board feed through the session', () => {
 
     const reader = new BrowserBoardSession(memoryStorage(), {
       fetch: (input, init) => server.fetch(String(input), init),
+      grant: server.grantOptions,
       now: () => new Date(STAMP),
     });
 

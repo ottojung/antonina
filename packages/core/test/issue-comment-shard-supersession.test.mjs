@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 
 import { SignedBoardStore } from '../dist/board-store.js';
+import { decodeGrantFrame, encodeGrantFrame } from '../dist/grant.js';
 import { fakeSkrynia } from './fake-skrynia.mjs';
 
 /**
@@ -55,12 +56,15 @@ function harness(server, { startMs = 0, maxAttempts = 1 } = {}) {
   let onPutPointer = null;
   const base = server.fetch.bind(server);
   const store = new SignedBoardStore({
-    fetch: (url, init = {}) => {
-      if ((init.method ?? 'GET') === 'PUT' && String(url).endsWith('board-v2') && onPutPointer !== null) {
-        return onPutPointer();
+    fetch: async (url, init = {}) => {
+      const body = init.body;
+      if (onPutPointer !== null && body instanceof Uint8Array && body.length >= 32) {
+        const { header } = decodeGrantFrame(body.subarray(32));
+        if (header.op === 'modify' && header.key === 'antonina/board-v2') return onPutPointer();
       }
       return base(url, init);
     },
+    grant: server.grantOptions,
     newId: () => `supersession-${++id}`,
     now: () => new Date(BASE_MS + clock),
     maxAttempts,
@@ -69,7 +73,11 @@ function harness(server, { startMs = 0, maxAttempts = 1 } = {}) {
     store,
     advance: (ms) => { clock += ms; },
     refusePointerCas: () => {
-      onPutPointer = () => new Response(null, { status: 412 });
+      // A definitive lost CAS, in the grant protocol's own vocabulary.
+      onPutPointer = () => new Response(
+        encodeGrantFrame({ v: 1, ok: false, error: 'content_mismatch' }),
+        { status: 200 },
+      );
     },
     allowPointerCas: () => { onPutPointer = null; },
   };
@@ -113,7 +121,7 @@ function commentShards(server) {
 
 /**
  * The storage key a logical ref resolves to, recomputed the way the store does
- * it: `board-v3-` plus base64url(sha256(storageCapability + ':' + ref)).
+ * it: `board-v3-` plus base64url(sha256(addressSecret + ':' + ref)).
  *
  * Needed because `commentRefs` holds LOGICAL refs (`v3:...`) while the double
  * stores objects under their LOCATOR. Comparing a ref against an object key
@@ -122,7 +130,7 @@ function commentShards(server) {
  */
 function storageKeyOf(credential, ref) {
   const digest = createHash('sha256')
-    .update(`${credential.storageCapability}:${ref}`)
+    .update(`${credential.addressSecret}:${ref}`)
     .digest('base64url');
   return `board-v3-${digest}`;
 }

@@ -9,6 +9,7 @@ test('initialization immediately commits a materialized board pointer and return
   const server = fakeSkrynia();
   const store = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     newId: (() => {
       let sequence = 0;
       return () => `id-${++sequence}`;
@@ -19,14 +20,13 @@ test('initialization immediately commits a materialized board pointer and return
   const initialized = await store.initialize();
   assert.equal(initialized.state.board.nextIssueNumber, 1);
   assert.equal(initialized.log, null);
-  // The board credential carries the capability Skrynia minted for the pointer
-  // object itself, not an ambient namespace capability: `capability-write`
-  // mints per object and keeps only a hash, so the value the creating response
-  // returned is the only thing that authorizes a later PUT of that object. This
-  // is the whole reason pointer CAS works, and asserting the wrong identity here
-  // is what let a shard-side capability mismatch reach production.
-  assert.equal(initialized.credential.storageCapability, server.capabilityOf('board-v2'));
-  assert.notEqual(initialized.credential.storageCapability, server.capability);
+  // The credential carries two distinct secrets: the address secret that
+  // names shards (never sent) and the opaque grant token that authorizes
+  // writes. The public program ID is routing only.
+  assert.match(initialized.credential.addressSecret, /^[0-9a-f]{64}$/);
+  assert.notEqual(initialized.credential.addressSecret, initialized.credential.grantToken);
+  assert.equal(initialized.credential.programId, server.programId);
+  assert.equal(initialized.credential.grantToken, server.grantToken);
   assert.equal(initialized.credential.keyId, initialized.credential.rootKeyId);
   assert.equal(server.signed.schemaVersion, 3);
   assert.equal(server.signed.format, 'compact-materialized-snapshots');
@@ -37,6 +37,7 @@ test('concurrent writers converge through the one pointer CAS without losing eit
   const server = fakeSkrynia();
   const first = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     newId: (() => { let n = 0; return () => `first-${++n}`; })(),
     now: () => new Date('2026-09-25T12:00:00.000Z'),
   });
@@ -44,11 +45,13 @@ test('concurrent writers converge through the one pointer CAS without losing eit
 
   const left = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     newId: (() => { let n = 0; return () => `left-${++n}`; })(),
     now: () => new Date('2026-09-25T12:01:00.000Z'),
   });
   const right = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     newId: (() => { let n = 0; return () => `right-${++n}`; })(),
     now: () => new Date('2026-09-25T12:02:00.000Z'),
   });
@@ -88,9 +91,9 @@ test('concurrent writers converge through the one pointer CAS without losing eit
 
 test('a wrong board key cannot open the materialized snapshots', async () => {
   const server = fakeSkrynia();
-  const store = new SignedBoardStore({ fetch: server.fetch.bind(server) });
+  const store = new SignedBoardStore({ fetch: server.fetch.bind(server), grant: server.grantOptions });
   const initialized = await store.initialize();
-  const wrong = { ...initialized.credential, storageCapability: 'b'.repeat(64) };
+  const wrong = { ...initialized.credential, addressSecret: 'b'.repeat(64) };
 
   await assert.rejects(
     () => store.append(wrong, {
@@ -106,7 +109,7 @@ test('a wrong board key cannot open the materialized snapshots', async () => {
 
 test('a tampered materialized pointer is rejected instead of becoming board state', async () => {
   const server = fakeSkrynia();
-  const store = new SignedBoardStore({ fetch: server.fetch.bind(server) });
+  const store = new SignedBoardStore({ fetch: server.fetch.bind(server), grant: server.grantOptions });
   const initialized = await store.initialize();
 
   server.bump({
@@ -138,6 +141,7 @@ test('initialization and later snapshot mutations are floored by imported timest
   };
   const store = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date('2026-09-25T12:00:00.000Z'),
     newId: (() => { let sequence = 0; return () => `floor-${++sequence}`; })(),
   });
@@ -155,7 +159,7 @@ test('initialization and later snapshot mutations are floored by imported timest
 
 test('board existence probing remains a cheap pointer-key check', async () => {
   const server = fakeSkrynia();
-  const store = new SignedBoardStore({ fetch: server.fetch.bind(server) });
+  const store = new SignedBoardStore({ fetch: server.fetch.bind(server), grant: server.grantOptions });
   assert.equal(await store.signedBoardExists(), false);
   assert.equal(server.signed, null);
   await store.initialize();

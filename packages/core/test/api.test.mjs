@@ -26,6 +26,7 @@ function api(server, options = {}) {
   let sequence = 0;
   return new BoardApi({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date(STAMP),
     newId: () => `api-${++sequence}`,
     ...options,
@@ -37,7 +38,11 @@ async function anotherCredentialWithSameBoardKey(initialized) {
   return createBoardCredential(
     initialized.trustAnchor,
     child,
-    initialized.credential.storageCapability,
+    initialized.credential.addressSecret,
+    {
+      programId: initialized.credential.programId,
+      grantToken: initialized.credential.grantToken,
+    },
   );
 }
 
@@ -107,14 +112,15 @@ test('a wrong shared board key is refused during credential verification', async
   const server = fakeSkrynia();
   const root = api(server);
   const initialized = await root.initialize();
-  const stale = { ...initialized.credential, storageCapability: 'b'.repeat(64) };
+  const stale = { ...initialized.credential, addressSecret: 'b'.repeat(64) };
 
   const methods = [];
   const watched = api(server, {
     credential: stale,
     trustAnchor: initialized.trustAnchor,
     rememberedHead: initialized.state.head,
-    fetch: async (url, init = {}) => { methods.push(init.method ?? 'GET'); return server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: server.grantOptions,
   });
 
   await assert.rejects(
@@ -134,7 +140,7 @@ test('storage read failures and wrong board keys are reported as authentication 
   const reader = api(server, {
     credential: initialized.credential,
     fetch: async (url, init = {}) => {
-      if (forbidden && (init.method ?? 'GET') === 'GET') {
+      if (forbidden) {
         return jsonResponse({ error: 'forbidden' }, 403);
       }
       return server.fetch(url, init);
@@ -145,17 +151,38 @@ test('storage read failures and wrong board keys are reported as authentication 
   forbidden = true;
   await assert.rejects(
     () => reader.createIssue('Unreadable'),
-    /failed \(403\)/,
+    /grant endpoint unavailable/,
   );
   assert.equal(reader.hasWriteAccess(), true, 'a transport read failure does not revoke the board key');
 
-  const stale = { ...initialized.credential, storageCapability: 'b'.repeat(64) };
+  const stale = { ...initialized.credential, addressSecret: 'b'.repeat(64) };
   const writer = api(server, { credential: stale });
   await assert.rejects(
     () => writer.createIssue('Wrong key'),
     /board key/i,
   );
   assert.equal(writer.hasWriteAccess(), false);
+});
+
+test('a refused grant token leaves the client read-only until a fresh credential', async () => {
+  const server = fakeSkrynia();
+  const root = api(server);
+  const initialized = await root.initialize();
+
+  const stale = { ...initialized.credential, grantToken: 'revoked-grant-token' };
+  const writer = api(server, { credential: stale });
+  await assert.rejects(() => writer.createIssue('Refused'), BoardStorageRejectedError);
+  assert.equal(writer.hasWriteAccess(), false);
+  assert.equal(writer.accessState().storageRejected, true);
+
+  // Reading is unaffected: the address secret, not the write token, opens shards.
+  const overview = await writer.loadOverview();
+  assert.equal(overview.issues.length, 0);
+
+  // A fresh credential restores editing.
+  writer.clearCredential();
+  const restored = await writer.verifyCredential(initialized.credential);
+  assert.equal(restored.canEdit, true);
 });
 
 test('a malformed credential cannot read the board', async () => {
@@ -236,7 +263,8 @@ test('an append to a board deleted after the credential was read reports as dele
     credential: initialized.credential,
     trustAnchor: initialized.trustAnchor,
     rememberedHead: initialized.state.head,
-    fetch: async (url, init = {}) => { methods.push(init.method ?? 'GET'); return server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: server.grantOptions,
   });
   const access = await writer.verifyCredential();
   assert.equal(access.canEdit, true);
@@ -270,7 +298,8 @@ test('reading reports a missing board as null and never creates one', async () =
   const server = fakeSkrynia();
   const methods = [];
   const client = api(server, {
-    fetch: async (url, init = {}) => { methods.push(init.method); return server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: server.grantOptions,
   });
 
   assert.equal(await client.readBoard(), null);
@@ -317,7 +346,8 @@ test('mutations fail closed on a missing board instead of creating one', async (
   const methods = [];
   const writer = api(server, {
     credential: initialized.credential,
-    fetch: async (url, init = {}) => { methods.push(init.method); return server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: server.grantOptions,
   });
 
   await assert.rejects(() => writer.createIssue('Blocked'), /does not exist/);
@@ -331,7 +361,8 @@ test('a missing board stays a read-only miss even for a client holding an anchor
   const methods = [];
   const client = api(server, {
     trustAnchor: elsewhere.trustAnchor,
-    fetch: async (url, init = {}) => { methods.push(init.method); return server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: server.grantOptions,
   });
 
   assert.equal(await client.readBoard(), null);
@@ -388,7 +419,8 @@ test('a rejected queue permutation leaves the stored log and the queue unchanged
   const server = fakeSkrynia();
   const methods = [];
   const client = api(server, {
-    fetch: async (url, init = {}) => { methods.push(init.method ?? 'GET'); return server.fetch(url, init); },
+    fetch: async (url, init = {}) => { const response = await server.fetch(url, init); methods.push(server.requests.at(-1)?.method ?? init.method ?? 'GET'); return response; },
+    grant: server.grantOptions,
   });
   await client.initialize();
   const one = (await client.createIssue('One')).number;

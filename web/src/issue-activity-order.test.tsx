@@ -28,6 +28,7 @@ import type { BoardIssue } from './model';
 import type { BoardAccessState, BoardOverview, IssueCommentPage, IssueListSummary } from '../../packages/core/src/api';
 import { compareIssueActivity, issueLastActivityOf, newestCommentAt } from '../../packages/core/src/api';
 import { SignedBoardStore } from '../../packages/core/src/board-store';
+import { grantTestDouble } from './grant-test-double';
 import {
   activityIssueOrder,
   closedIssueOrder,
@@ -496,6 +497,9 @@ function capabilityHash(value: string): string {
 
 function fakeSkrynia() {
   const objects = new Map<string, { value: unknown; mode: string; capabilityHash: string | null; revision: number }>();
+  const grant = grantTestDouble(objects, {
+    makeEntry: (value) => ({ value, mode: 'grant', capabilityHash: null, revision: 1 }),
+  });
   const issued = new Map<string, string>();
   const capability = 'a'.repeat(64);
   let mintCount = 0;
@@ -506,7 +510,12 @@ function fakeSkrynia() {
   return {
     capability,
     objects,
+    programId: grant.programId,
+    grantToken: grant.grantToken,
+    grantOptions: grant.options,
     async fetch(url: string, init: RequestInit = {}): Promise<Response> {
+      const handled = await grant.handle(url, init);
+      if (handled !== null) return handled;
       const method = init.method ?? 'GET';
       const key = keyOf(url);
       const body = init.body === undefined ? null : JSON.parse(String(init.body));
@@ -600,6 +609,7 @@ describe('the store mints the field the web order consumes', () => {
     let id = 0;
     const store = new SignedBoardStore({
       fetch: server.fetch.bind(server) as unknown as typeof fetch,
+      grant: server.grantOptions,
       newId: () => `board-180-${(id += 1)}`,
       now: () => new Date(COMMENTED),
     });

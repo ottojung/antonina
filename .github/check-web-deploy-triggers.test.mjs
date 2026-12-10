@@ -113,9 +113,15 @@ test('the traced make target comes from a run step, not from a comment', (t) => 
   // 44 here. Do not resolve a later drift by widening the assertion to a range;
   // move the literal and attribute the change.
   // Recounted on pristine main 4781323 on 2026-11-03: the actual traced set
-  // is 43 at this revision (the historical 44 above is no longer current).
+  // is 43 at that revision (the historical 44 above is no longer current).
+  //
+  // The grant transport adds TWO traced inputs, so this revision is 45:
+  // `packages/core/src/grant.ts` (the ordinary grant client the board store now
+  // reaches) and `web/src/grant-test-double.ts` (the web suite's typed grant
+  // double). Both are covered by the existing `packages/core/**` and `web/**`
+  // filters. Measured, not assumed: the checker reports 45 here.
   // Preserve the exact-count assertion so future graph drift remains visible.
-  assert.match(result.stdout, /traced bundle inputs: 43/);
+  assert.match(result.stdout, /traced bundle inputs: 45/);
 });
 
 test('a bare filename include is traced as the file it names', (t) => {

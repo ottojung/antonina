@@ -5,6 +5,7 @@ import {
   sha256Id,
   type CanonicalValue,
 } from './canonical.js';
+import { GrantClient, GrantError } from './grant.js';
 import {
   credentialTrustAnchor,
   verifyBoardCredential,
@@ -102,9 +103,16 @@ const POINTER_FORMAT = 'compact-materialized-snapshots' as const;
 /** The pre-cutover pointer format. Import source only; never served. */
 const LEGACY_POINTER_FORMAT = 'materialized-snapshots' as const;
 const POINTER_KEY = 'board-v2';
+/** The grant object-key namespace this board owns. */
+const GRANT_KEY_PREFIX = 'antonina/';
 const DIRECTORY_PAGE_SIZE = 50;
 const DEFAULT_MAX_ATTEMPTS = 6;
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8', { fatal: true });
+
+function grantKey(logicalRef: string): string {
+  return GRANT_KEY_PREFIX + logicalRef;
+}
 
 /**
  * A shard ref is the digest of the shard's own canonical bytes, so it names a
@@ -641,11 +649,14 @@ interface StateBundle {
 export class ShardedBoardStoreError extends Error {
   readonly status: number | null;
   readonly method: string | null;
+  /** The stable grant error name, when this came from a definitive grant refusal. */
+  readonly code: string | null;
 
-  constructor(message: string, options: { cause?: unknown; status?: number; method?: string } = {}) {
+  constructor(message: string, options: { cause?: unknown; status?: number; method?: string; code?: string } = {}) {
     super(message, { cause: options.cause });
     this.status = options.status ?? null;
     this.method = options.method ?? null;
+    this.code = options.code ?? null;
   }
 }
 
@@ -1307,8 +1318,8 @@ export interface BoardCutoverState {
 
 export class ShardedBoardStore {
   private readonly fetcher: typeof fetch;
-  private readonly baseUrl: string;
-  private readonly pointerUrl: string;
+  private readonly grantEndpoint: string;
+  private configuredProgramId: string | null;
   private readonly maxAttempts: number;
   private readonly now: () => Date;
   private readonly newId: () => string;
@@ -1345,62 +1356,101 @@ export class ShardedBoardStore {
       throw new RangeError('maxAttempts must be positive');
     }
     this.fetcher = options.fetch ?? fetch.bind(globalThis);
-    this.baseUrl = (options.baseUrl ?? '/_skrynia').replace(/\/$/, '');
-    this.pointerUrl = `${this.baseUrl}/store/antonina/${encodeURIComponent(POINTER_KEY)}`;
+    const baseUrl = (options.baseUrl ?? '/_skrynia').replace(/\/$/, '');
+    this.grantEndpoint = options.grant?.endpoint ?? `${baseUrl}/`;
+    this.configuredProgramId = options.grant?.programId?.toLowerCase() ?? null;
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.now = options.now ?? (() => new Date());
     this.newId = options.newId ?? defaultId;
   }
 
-  private async locator(storageCapability: string, logicalRef: string): Promise<string> {
-    const bytes = textEncoder.encode(storageCapability + ':' + logicalRef);
+  private async locator(addressSecret: string, logicalRef: string): Promise<string> {
+    const bytes = textEncoder.encode(addressSecret + ':' + logicalRef);
     return 'board-v3-' + base64UrlEncode(await sha256(bytes));
   }
 
-  private async url(storageCapability: string, logicalRef: string): Promise<string> {
-    return `${this.baseUrl}/store/antonina/${encodeURIComponent(await this.locator(storageCapability, logicalRef))}`;
+  /**
+   * Adopts the program ID a just-created credential names. The store is
+   * constructed before a bootstrap credential exists, so this is how the
+   * public-read routes learn the ID without a second store instance.
+   */
+  adoptProgramId(programId: string): void {
+    this.configuredProgramId = programId.toLowerCase();
   }
 
-  private async parseJson(response: Response, context: string): Promise<unknown> {
+  /** The grant client for one program ID, public routing only. */
+  private grant(programId?: string): GrantClient {
+    const id = programId ?? this.configuredProgramId;
+    if (id === null) {
+      throw new ShardedBoardStoreError('Antonina grant program ID is required');
+    }
+    return new GrantClient({
+      endpoint: this.grantEndpoint,
+      programId: id,
+      fetch: this.fetcher,
+    });
+  }
+
+  private decodeJsonObject(bytes: Uint8Array, logicalRef: string): unknown {
     try {
-      return await response.json();
+      return JSON.parse(textDecoder.decode(bytes));
     } catch (cause) {
-      throw new ShardedBoardStoreError(`${context} returned invalid JSON`, { cause });
+      throw new ShardedBoardStoreError(`Grant object ${logicalRef} returned invalid JSON`, { cause });
     }
   }
 
-  private error(method: string, key: string, response: Response): ShardedBoardStoreError {
-    return new ShardedBoardStoreError(
-      `Skrynia ${method} Antonina ${key} failed (${response.status})`,
-      { status: response.status, method },
-    );
+  /**
+   * A public known-key read of one board object. Reads need no token: the key
+   * is the address, and shard keys are unguessable without the address secret.
+   */
+  async readPublicJson(
+    logicalRef: string,
+    programId?: string,
+  ): Promise<JsonObject<unknown> | null> {
+    const object = await this.grant(programId).get(grantKey(logicalRef));
+    if (object === null) return null;
+    return { value: this.decodeJsonObject(object.value, logicalRef), etag: object.sha256 };
   }
 
-  async readPointer(): Promise<JsonObject<ShardedBoardPointer> | null> {
-    const response = await this.fetcher(this.pointerUrl, { cache: 'no-store' });
-    if (response.status === 404) return null;
-    if (response.status !== 200) throw this.error('GET', POINTER_KEY, response);
-    const etag = response.headers.get('ETag');
-    if (!etag) throw new ShardedBoardStoreError('Skrynia board pointer returned no ETag');
-    const value = await this.parseJson(response, 'Skrynia board pointer');
-    const pointer = pointerOf(value);
-    return pointer === null ? null : { value: pointer, etag };
+  /** Create-only write of one board object, used for the initialization bootstrap. */
+  async createPublicJson(
+    logicalRef: string,
+    value: unknown,
+    programId: string,
+    token: string,
+  ): Promise<void> {
+    try {
+      await this.grant(programId).create(token, grantKey(logicalRef), textEncoder.encode(JSON.stringify(value)));
+    } catch (error) {
+      if (error instanceof GrantError && error.code !== null) {
+        throw new ShardedBoardStoreError(
+          `Grant create Antonina ${logicalRef} refused (${error.code})`,
+          { cause: error, code: error.code },
+        );
+      }
+      throw this.grantFailure(error, 'create', logicalRef);
+    }
   }
 
-  private async getJson<T>(storageCapability: string, logicalRef: string): Promise<JsonObject<T> | null> {
-    const response = await this.fetcher(await this.url(storageCapability, logicalRef), { cache: 'no-store' });
-    if (response.status === 404) return null;
-    if (response.status !== 200) throw this.error('GET', logicalRef, response);
-    const etag = response.headers.get('ETag');
-    if (!etag) throw new ShardedBoardStoreError(`Skrynia v3 object ${logicalRef} returned no ETag`);
+  async readPointer(programId?: string): Promise<JsonObject<ShardedBoardPointer> | null> {
+    const stored = await this.readPublicJson(POINTER_KEY, programId);
+    if (stored === null) return null;
+    const pointer = pointerOf(stored.value);
+    return pointer === null ? null : { value: pointer, etag: stored.etag };
+  }
+
+  private async getJson<T>(credential: BoardCredential, logicalRef: string): Promise<JsonObject<T> | null> {
+    const key = await this.locator(credential.addressSecret, logicalRef);
+    const object = await this.grant(credential.programId).get(grantKey(key));
+    if (object === null) return null;
     return {
-      value: await this.parseJson(response, `Skrynia v3 object ${logicalRef}`) as T,
-      etag,
+      value: this.decodeJsonObject(object.value, logicalRef) as T,
+      etag: object.sha256,
     };
   }
 
-  private async requireJson<T>(storageCapability: string, logicalRef: string): Promise<JsonObject<T>> {
-    const value = await this.getJson<T>(storageCapability, logicalRef);
+  private async requireJson<T>(credential: BoardCredential, logicalRef: string): Promise<JsonObject<T>> {
+    const value = await this.getJson<T>(credential, logicalRef);
     if (value === null) {
       throw new ShardedBoardStoreError('Antonina board key does not open the current materialized snapshot');
     }
@@ -1410,238 +1460,140 @@ export class ShardedBoardStore {
   /**
    * Publishes one shard under the ref its own content names.
    *
-   * The mode is `public-write`, and that is a deliberate consequence of how
-   * Skrynia issues capabilities rather than a preference. A `capability-write`
-   * object gets a *fresh per-object* capability minted at POST and only its hash
-   * is retained; the caller's `X-Skrynia-Capability` is not adopted. So the only
-   * value that authorizes a later PUT or DELETE of that object is the one the
-   * creating response returned, and the hash cannot be inverted back to it.
+   * A shard write is an ordinary grant create with the board's shared grant
+   * token. The key is derived from the address secret and the ref, and create
+   * is create-only, so Antonina never replaces a shard in place. An
+   * `object_exists` refusal is a confirmation only after the stored bytes are
+   * read back and re-derived to the same ref; otherwise it is a collision and
+   * the write fails loudly rather than accepting a body this ref does not name.
    *
-   * That is fine for `board-v2`, which is created once and thereafter guarded by
-   * exactly that value -- `initialize` reads it out of the POST response and it
-   * becomes the board credential. It does not work for a shard. A mutation
-   * reclaims shards an *earlier* mutation wrote, possibly by a different client
-   * in a different process, so the capability that would authorize the delete is
-   * gone unless every shard's capability is persisted as new secret material
-   * inside the board. Deriving the ability to delete from the one board key
-   * instead is what keeps the current access assumption intact: possession of the
-   * board credential is what grants access, because shard locators are derived
-   * from it and are unguessable without it.
-   *
-   * `public-write` is reclaimable -- Skrynia accepts DELETE for it -- and it is
-   * the mode the pre-immutable sharded model used for exactly these shards.
-   *
-   * WHAT IS ACTUALLY GUARANTEED HERE, because it is easy to state wrongly.
-   * `public-write` does **not** make a shard immutable. A holder of the locator
-   * can PUT over the object anonymously, with or without `If-Match`: `If-Match`
-   * is honoured when present and is optional. So "no reader can observe a shard
-   * change under it" is **not** a property of the storage.
-   *
-   * What holds is two things, and both are ours:
-   *
-   *   1. Antonina never overwrites. This method POSTs and treats an occupied ref
-   *      as a confirmation, never a force; nothing in this file PUTs a shard.
-   *   2. The locator is `board-v3-` + base64url(sha256(capability + ':' + ref)),
-   *      so addressing a shard at all requires the board credential. Reads are
-   *      unauthenticated, so the secrecy of the locator is the whole of the
-   *      read path's protection -- a locator that has ever been seen is a shard
-   *      that can be read and rewritten.
-   *
-   * Under those two, the properties the immutable model bought still hold: a
-   * crash before the pointer CAS leaves objects no reader can reach, two
-   * concurrent writers produce disjoint object sets with one winner at the CAS,
-   * and a reader cannot observe a shard change caused by a writer, because no
-   * writer performs one. What changes is only that a superseded shard can now be
-   * deleted.
-   *
-   * The 409 confirmation re-derives the stored object's ref from its content
-   * rather than comparing the response to what was sent. A content-addressed ref
-   * makes that the only check that is exact: the stored bytes may be ordered
-   * differently from the canonical bytes that were hashed, so a structural
-   * comparison would accept a value that is not the one this ref names. It is
-   * also what makes an externally overwritten shard *detectable* rather than
-   * silently believed: a PUT that replaced the body would make this check fail
-   * loudly instead of being absorbed as a benign 409.
-   *
-   * WHY NO `If-Match` ON ANY SHARD OPERATION. Deliberate, recorded here because the
-   * absence is otherwise indistinguishable from an oversight. The question is
-   * whether a stale ETag is the difference between a benign retry and silent
-   * corruption, and on this format it is not -- for either shard operation.
-   *
-   *   * The create path has no prior version to condition on, so there is no
-   *     meaningful `If-Match` value to send against a POST that is meant to
-   *     either create the ref or confirm it. The check this path actually has is
-   *     strictly stronger than an ETag comparison: 409 plus content
-   *     re-derivation, which rejects a body that is not the one this ref names --
-   *     including a body an anonymous writer put there, which an ETag read before
-   *     the POST would not catch.
-   *   * The delete path's failure mode is authority, not concurrency. The real
-   *     hazard is deleting a ref that a newer generation pinned again, and that is
-   *     a question about which generation pins this ref, answered on the client by
-   *     `introducedRefs` and `pinnedAgain` where the knowledge lives. An ETag is
-   *     the wrong instrument for that question twice over. It would be the wrong
-   *     one because deleting the object is still the intent whoever replaced it --
-   *     the thing to protect is a ref, and a ref is a name this code holds, not a
-   *     body on the server. And it could not be enforced anyway: at Skrynia
-   *     `0b5adde` (and unchanged at `21eca665`) `If-Match` is read in `handlePut`
-   *     only, and `handleDelete` never looks at the header, so a conditional DELETE
-   *     would be accepted unconditionally and there is no 412 here to be a spurious
-   *     retry or a protection. That is a dated reading of one revision, not a
-   *     specification, and a Skrynia change that taught `handleDelete` to honour
-   *     `If-Match` would falsify this paragraph rather than satisfy it. Antonina
-   *     never GETs the ETag it would have to condition on in any case.
-   *
-   * `If-Match` therefore stays on the pointer CAS in `commitPointer`, which is the
-   * only operation where a lost race is silent corruption rather than a benign
-   * refusal: two writers that both PUT successfully would publish a generation
-   * computed from a base neither of them saw. It is also the only operation that
-   * changes what any client will read.
-   *
-   * REVERSAL CONDITION, and this is the part that matters later: any future
-   * read-modify-write against an *existing* shard -- an in-place update, as
-   * opposed to today's write-a-new-ref-and-supersede-the-old -- makes `If-Match`
-   * mandatory on that operation, and this decision must be revisited before such a
-   * change is written. The feed tail page is the obvious candidate: `appendFeed`
-   * currently rewrites it through `writeShard` as a POST of a new content-
-   * addressed ref, and it is safe only because it is content-addressed. Turning it
-   * into an in-place PUT removes the property this design rests on.
-   *
-   * WHY THE PROBE TRANSCRIPT IS NOT COMMITTED AS A FIXTURE. A deliberate absence,
-   * recorded so it is not read as an oversight. The 2026-09-29 probe transcript
-   * that established the overwrite and reclaim premises exists and is not in this
-   * repository, and it is not committed, because committing it would make the
-   * artefact durable, widely read, and easy to treat as the contract it is not. It
-   * would also be a second-hand transcription: nobody here ran the probe, so a
-   * committed transcript would carry one more remove of authority between the
-   * observation and the reader than the prose already committed here does. What is
-   * committed instead is the prose contract in the test suite, labelled in both
-   * places it appears -- `test/skrynia-contract.mjs` and
-   * `test/board-v3-storage.test.mjs` -- as a dated observation of one deployment
-   * and not a specification, with its own limits stated: the probe was
-   * unauthenticated, the server carried no version identifier to pin it to, and
-   * the scope of a capability across namespaces or keys was deliberately not
-   * tested. Those labels are the protection this outcome asks for; a transcript
-   * fixture would add risk, not remove it. Reversal condition: if a future
-   * deployment is versioned and the same matrix is re-run against two of them, a
-   * labelled fixture becomes worth committing, because it would then be pinned to
-   * something rather than to a date.
+   * A transport failure is an unknown outcome, not a definitive refusal.
+   * Resolving it by reading the key is not a replay: if the create committed,
+   * the content-addressed object is there and verifies; if it is absent, the
+   * caller sees the original failure. No write is ever re-issued blind.
    */
-  private async writeShard(
-    storageCapability: string,
-    value: unknown,
-  ): Promise<string> {
+  private async writeShard(credential: BoardCredential, value: unknown): Promise<string> {
     const ref = await shardRef(value);
-    // Recorded so the reclamation can tell a ref that this commit *replaced* from
-    // one it re-established. Content addressing makes that distinction necessary
-    // rather than tidy: closing an issue and reopening it puts the queue back to
-    // the content it had, and a QueueSnapshot is only its numbers and carries no
-    // timestamp, so that rewrite is byte-identical and content addressing hands
-    // back the very ref the close superseded. A ref recorded as superseded two
-    // generations ago is then written again, is pinned by the current generation
-    // again, and deleting it on the recorded list alone would break the board.
-    // The re-establishing case is that content-identical rewrite -- the queue
-    // shard's close/reopen, and equally a queue reorder A -> B -> A -- and NOT an
-    // issue body edited A -> B -> A: an IssueSnapshot embeds issue.updatedAt,
-    // which advances on every edit, so that round trip gets a different ref and
-    // re-establishes nothing. (Measured; see test/board-v3-storage.test.mjs "a
-    // shard re-established by content addressing is not reclaimed".)
-    // Subtracting the
-    // refs written by this commit is exact and free -- a superseded ref that this
-    // generation pins must have been re-written here, because a ref this
-    // generation merely carried forward was already pinned by the previous one
-    // and so was never recorded as superseded at all.
+    // Recorded so reclamation can tell a ref this commit *replaced* from one it
+    // re-established: a content-identical rewrite (queue A -> B -> A) writes the
+    // very ref an earlier generation superseded, and deleting it on the recorded
+    // list alone would break the board.
     this.writtenRefs.add(ref);
-    const response = await this.fetcher(await this.url(storageCapability, ref), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Skrynia-Mode': 'public-write',
-      },
-      body: JSON.stringify(value),
-    });
-    if (response.status === 201) return ref;
-    if (response.status !== 409) throw this.error('POST', ref, response);
-    const current = await this.requireJson<unknown>(storageCapability, ref);
-    if (await shardRef(current.value) !== ref) {
-      throw new ShardedBoardStoreError(`Antonina shard collision at ${ref}`);
+    const key = grantKey(await this.locator(credential.addressSecret, ref));
+    const bytes = textEncoder.encode(JSON.stringify(value));
+    const client = this.grant(credential.programId);
+    try {
+      await client.create(credential.grantToken, key, bytes);
+      return ref;
+    } catch (error) {
+      if (error instanceof GrantError && error.code === 'object_exists') {
+        const current = await this.requireJson<unknown>(credential, ref);
+        if (await shardRef(current.value) !== ref) {
+          throw new ShardedBoardStoreError(`Antonina shard collision at ${ref}`);
+        }
+        return ref;
+      }
+      if (error instanceof GrantError && error.transport) {
+        const current = await this.getJson<unknown>(credential, ref).catch(() => null);
+        if (current !== null && await shardRef(current.value) === ref) return ref;
+      }
+      throw this.grantFailure(error, 'create', ref);
     }
-    return ref;
+  }
+
+  /** One grant refusal, classified as a store error without inventing a success. */
+  private grantFailure(error: unknown, operation: string, key: string): ShardedBoardStoreError {
+    if (error instanceof GrantError) {
+      return error.code === null
+        ? new ShardedBoardStoreError(`Grant ${operation} Antonina ${key} had an unknown outcome`, { cause: error })
+        : new ShardedBoardStoreError(
+          `Grant ${operation} Antonina ${key} refused (${error.code})`,
+          { cause: error, code: error.code },
+        );
+    }
+    return error instanceof ShardedBoardStoreError
+      ? error
+      : new ShardedBoardStoreError(String(error), { cause: error });
   }
 
   /**
-   * Removes one superseded shard, under the same `public-write` authority that
-   * wrote it. No credential is sent, and none is needed: DELETE on a
-   * public-write object is unauthenticated, which is the property that makes a
-   * shard reclaimable by a client that never saw its creating response.
+   * Removes one superseded shard.
    *
-   * No `If-Match` is sent here, deliberately; the decision and its reversal
-   * condition are recorded on `writeShard`.
-   *
-   * Best-effort by design: this runs after the pointer has already committed, so
-   * a failure here is a leak, never a lost write, and it is reported rather than
-   * thrown. What the four outcomes mean is the whole of the reclaim premise, so
-   * they are distinguished rather than folded:
-   *
-   *   * `200` -- deleted. The only outcome that is a success.
-   *   * `404` -- already gone, which is the goal state. Benign: this is how a
-   *     lost race between two reclaimers resolves, and what a second pass over an
-   *     already-swept set sees. Counted, because a 404 still means the object may
-   *     have been in the namespace, but not as an anomaly.
-   *   * `403` -- refused. There is no benign cause for this on the reclamation
-   *     path: `supersededRefs` is only ever populated with refs the new
-   *     materialiser wrote as `public-write`, so a pre-cutover `immutable` shard
-   *     can never be in the set. A 403 means the server's policy changed under
-   *     the premise, which is the failure that silently turns this whole fix into
-   *     a no-op, so it is counted separately and never retried -- a policy will
-   *     not answer differently on the next attempt, and retrying would multiply
-   *     the cost of a broken premise by the attempt count on every mutation.
-   *   * anything else, or a transport failure -- an error, retried a small number
-   *     of times because it is the one outcome plausibly worth retrying, and
-   *     counted if it survives.
+   * The object is read first so the delete can carry its exact digest as the
+   * CAS precondition: a shard whose bytes changed between the read and the
+   * delete is refused rather than removed. `object_not_found` is the benign
+   * already-gone outcome. Best-effort by design: this runs after the pointer
+   * committed, so a failure here is a leak, never a lost write, and it is
+   * reported rather than thrown.
    */
-  private async deleteShard(storageCapability: string, ref: string): Promise<DeleteOutcome> {
-    const url = await this.url(storageCapability, ref);
+  private async deleteShard(credential: BoardCredential, ref: string): Promise<DeleteOutcome> {
+    const key = grantKey(await this.locator(credential.addressSecret, ref));
+    const client = this.grant(credential.programId);
     for (let attempt = 1; attempt <= RECLAIM_DELETE_ATTEMPTS; attempt += 1) {
-      let response: Response;
+      let current;
       try {
-        response = await this.fetcher(url, { method: 'DELETE' });
-      } catch (error) {
+        current = await client.get(key);
+      } catch {
         if (attempt === RECLAIM_DELETE_ATTEMPTS) return 'error';
         await delay(RECLAIM_RETRY_BACKOFF_MS * attempt);
         continue;
       }
-      if (response.status === 200) return 'deleted';
-      if (response.status === 404) return 'absent';
-      if (response.status === 403) return 'refused';
-      if (attempt === RECLAIM_DELETE_ATTEMPTS) return 'error';
-      await delay(RECLAIM_RETRY_BACKOFF_MS * attempt);
+      if (current === null) return 'absent';
+      let stored: unknown;
+      try {
+        stored = JSON.parse(textDecoder.decode(current.value));
+      } catch {
+        return 'refused';
+      }
+      if (await shardRef(stored) !== ref) return 'refused';
+      try {
+        await client.delete(credential.grantToken, key, current.sha256);
+        return 'deleted';
+      } catch (error) {
+        if (error instanceof GrantError) {
+          if (error.code === 'object_not_found') return 'absent';
+          if (error.code === 'content_mismatch'
+              || error.code === 'grant_operation_forbidden'
+              || error.code === 'location_not_authorized'
+              || error.code === 'invalid_grant_user_token') return 'refused';
+        }
+        if (attempt === RECLAIM_DELETE_ATTEMPTS) return 'error';
+        await delay(RECLAIM_RETRY_BACKOFF_MS * attempt);
+      }
     }
     return 'error';
   }
 
   /**
-   * The one conditional write in this format, and the only one that needs to be.
-   * `If-Match` is load-bearing here and deliberately absent from every shard
-   * operation; the decision, its reason and its reversal condition are recorded on
-   * `writeShard`.
+   * The one digest-CAS write in this format. `etag` is the sha256 of the
+   * pointer bytes the caller read; a lost race is `content_mismatch` (or the
+   * pointer is gone) and is reported as `false` so the caller re-reads and
+   * re-derives. A `null` etag means the pointer does not exist yet and is
+   * created.
    */
   private async commitPointer(
-    storageCapability: string,
-    etag: string,
+    credential: BoardCredential,
+    etag: string | null,
     pointer: ShardedBoardPointer,
   ): Promise<boolean> {
-    const response = await this.fetcher(this.pointerUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Skrynia-Capability': storageCapability,
-        'If-Match': etag,
-      },
-      body: JSON.stringify(pointer),
-    });
-    if (response.status === 412) return false;
-    if (response.status !== 200) throw this.error('PUT', POINTER_KEY, response);
-    return true;
+    const bytes = textEncoder.encode(JSON.stringify(pointer));
+    const client = this.grant(credential.programId);
+    try {
+      if (etag === null) {
+        await client.create(credential.grantToken, grantKey(POINTER_KEY), bytes);
+      } else {
+        await client.modify(credential.grantToken, grantKey(POINTER_KEY), bytes, etag);
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof GrantError
+          && (error.code === 'content_mismatch'
+            || error.code === 'object_not_found'
+            || error.code === 'object_exists')) {
+        return false;
+      }
+      throw this.grantFailure(error, etag === null ? 'create' : 'modify', POINTER_KEY);
+    }
   }
 
   private async readMeta(
@@ -1652,7 +1604,7 @@ export class ShardedBoardStore {
     if (pointer.boardId !== anchor.boardId || pointer.rootKeyId !== anchor.rootKeyId) {
       throw new ShardedBoardStoreError('Antonina board pointer does not match this credential');
     }
-    const stored = await this.requireJson<unknown>(credential.storageCapability, pointer.metaRef);
+    const stored = await this.requireJson<unknown>(credential, pointer.metaRef);
     const meta = parseMeta(stored.value);
     if (meta.boardId !== pointer.boardId
         || meta.rootKeyId !== pointer.rootKeyId
@@ -1680,7 +1632,7 @@ export class ShardedBoardStore {
     ref: string,
   ): Promise<ShardedBoardMeta | null> {
     const anchor = credentialTrustAnchor(credential);
-    const stored = await this.getJson<unknown>(credential.storageCapability, ref);
+    const stored = await this.getJson<unknown>(credential, ref);
     if (stored === null) return null;
     const meta = parseMeta(stored.value);
     if (meta.boardId !== anchor.boardId || meta.rootKeyId !== anchor.rootKeyId) {
@@ -1696,7 +1648,7 @@ export class ShardedBoardStore {
   ): Promise<DirectoryPage | null> {
     const ref = meta.directoryRefs[page - 1];
     if (ref === undefined || ref === null) return null;
-    const stored = await this.requireJson<unknown>(credential.storageCapability, ref);
+    const stored = await this.requireJson<unknown>(credential, ref);
     const value = stored.value;
     if (!isRecord(value)
         || value.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -1737,7 +1689,7 @@ export class ShardedBoardStore {
   ): Promise<BoardMessage[]> {
     const commentRef = snapshot.commentRefs[index];
     if (commentRef === undefined) return [];
-    const pageStored = await this.requireJson<unknown>(credential.storageCapability, commentRef);
+    const pageStored = await this.requireJson<unknown>(credential, commentRef);
     const pageValue = pageStored.value;
     if (!isRecord(pageValue)
         || pageValue.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -1756,7 +1708,7 @@ export class ShardedBoardStore {
     ref: string,
     withMessages: boolean,
   ): Promise<{ snapshot: IssueSnapshot; issue: BoardIssue }> {
-    const stored = await this.requireJson<unknown>(credential.storageCapability, ref);
+    const stored = await this.requireJson<unknown>(credential, ref);
     const value = stored.value;
     if (!isRecord(value)
         || value.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -1831,7 +1783,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     commentRef: string,
     page: number,
   ): Promise<BoardMessage[]> {
-    const pageStored = await this.requireJson<unknown>(credential.storageCapability, commentRef);
+    const pageStored = await this.requireJson<unknown>(credential, commentRef);
     const pageValue = pageStored.value;
     if (!isRecord(pageValue)
         || pageValue.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -1901,7 +1853,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
   }
 
   private async readQueue(credential: BoardCredential, meta: ShardedBoardMeta): Promise<string[]> {
-    const stored = await this.requireJson<unknown>(credential.storageCapability, meta.queueRef);
+    const stored = await this.requireJson<unknown>(credential, meta.queueRef);
     const value = stored.value;
     if (!isRecord(value)
         || value.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -1916,7 +1868,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
   // Pre-v5 catalogs can contain signed-era machine-addressed records.
   // Verify the wrapper but never expose or interpret the archived fields.
   private async readCatalog(credential: BoardCredential, meta: ShardedBoardMeta): Promise<CatalogSnapshot> {
-    const stored = await this.requireJson<unknown>(credential.storageCapability, meta.catalogRef);
+    const stored = await this.requireJson<unknown>(credential, meta.catalogRef);
     const value = stored.value;
     if (!isRecord(value)
         || value.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -2079,7 +2031,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       // comment page that is superseded often. That is bounded by the sweep and
       // not by the number of comments: pages before it are never rewritten, so
       // they resolve to the same refs for the life of the issue.
-      const ref = await this.writeShard(credential.storageCapability, page);
+      const ref = await this.writeShard(credential, page);
       if (commentRefs.length < pageNumber) commentRefs.push(ref);
       else {
         superseded.push(commentRefs[pageNumber - 1]!);
@@ -2096,7 +2048,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       lastActivityAt: newestCommentOf(issue),
       commentRefs,
     };
-    return { ref: await this.writeShard(credential.storageCapability, snapshot), superseded };
+    return { ref: await this.writeShard(credential, snapshot), superseded };
   }
 
   private async writeDirectoryPage(
@@ -2112,7 +2064,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       page,
       entries: [...entries].sort((left, right) => left.number.localeCompare(right.number)),
     };
-    const ref = await this.writeShard(credential.storageCapability, value);
+    const ref = await this.writeShard(credential, value);
     return { ref, superseded: superseded === null ? [] : [superseded] };
   }
 
@@ -2181,7 +2133,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         total: state.board.issues.filter((issue) => issue.state === issueState).length,
         entries: clone(entries),
       };
-      const ref = await this.writeShard(credential.storageCapability, value);
+      const ref = await this.writeShard(credential, value);
       const previousRef = previousRefs[index];
       if (previousRef !== undefined) superseded.push(previousRef);
       refs.push(ref);
@@ -2206,7 +2158,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     if (meta.feedCount % V3_FEED_PAGE_SIZE !== 0) {
       const previousRef = refs[pageNumber - 1];
       if (previousRef === undefined) throw new ShardedBoardStoreError('Antonina feed page reference is missing');
-      const previous = await this.requireJson<unknown>(credential.storageCapability, previousRef);
+      const previous = await this.requireJson<unknown>(credential, previousRef);
       if (!isRecord(previous.value) || !Array.isArray(previous.value.entries)) {
         throw new ShardedBoardStoreError('Antonina feed page is malformed');
       }
@@ -2222,7 +2174,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     // Only the tail feed page is rewritten; every sealed page is carried in
     // `refs` and never written again, so feed storage is O(entries) rather than
     // O(entries^2).
-    const ref = await this.writeShard(credential.storageCapability, page);
+    const ref = await this.writeShard(credential, page);
     const superseded = refs[pageNumber - 1] === undefined ? [] : [refs[pageNumber - 1]!];
     refs[pageNumber - 1] = ref;
     return { refs, count: meta.feedCount + 1, superseded };
@@ -2238,7 +2190,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       boardId,
       numbers: [...numbers],
     };
-    return this.writeShard(credential.storageCapability, value);
+    return this.writeShard(credential, value);
   }
 
   private async writeCatalogSnapshot(credential: BoardCredential, boardId: string): Promise<string> {
@@ -2246,14 +2198,14 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       schemaVersion: SHARDED_BOARD_SCHEMA_VERSION,
       boardId,
     };
-    return this.writeShard(credential.storageCapability, value);
+    return this.writeShard(credential, value);
   }
 
   private async writeMeta(
     credential: BoardCredential,
     meta: ShardedBoardMeta,
   ): Promise<string> {
-    return this.writeShard(credential.storageCapability, meta);
+    return this.writeShard(credential, meta);
   }
 
   /**
@@ -2362,9 +2314,9 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         eligible = true;
         for (const ref of new Set(meta.supersededRefs)) {
           if (pinnedAgain.has(ref)) continue;
-          outcome[await this.deleteShard(credential.storageCapability, ref)] += 1;
+          outcome[await this.deleteShard(credential, ref)] += 1;
         }
-        outcome[await this.deleteShard(credential.storageCapability, cursor)] += 1;
+        outcome[await this.deleteShard(credential, cursor)] += 1;
       }
       // After processing, not before: what this generation wrote says nothing
       // about whether the refs IT superseded are still pinned by a newer one.
@@ -2425,7 +2377,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
           page,
           messages: clone(messages),
         };
-        commentRefs.push(await this.writeShard(credential.storageCapability, value));
+        commentRefs.push(await this.writeShard(credential, value));
         for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
           commentIndexes.set(messages[messageIndex]!.id, (page - 1) * V3_COMMENT_PAGE_SIZE + messageIndex);
         }
@@ -2440,7 +2392,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         lastActivityAt: newestCommentOf(issue),
         commentRefs,
       };
-      const issueRef = await this.writeShard(credential.storageCapability, snapshot);
+      const issueRef = await this.writeShard(credential, snapshot);
       issueRefs.set(issue.number, issueRef);
       const pageNumber = Math.floor(issueIndex / DIRECTORY_PAGE_SIZE) + 1;
       const entries = directoryPages.get(pageNumber) ?? [];
@@ -2503,7 +2455,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         page: index + 1,
         entries: clone(feedPages[index]!),
       };
-      feedPageRefs.push(await this.writeShard(credential.storageCapability, page));
+      feedPageRefs.push(await this.writeShard(credential, page));
     }
 
     const updatedAt = stored.log === null
@@ -2544,7 +2496,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       revision,
       metaRef,
     };
-    if (!await this.commitPointer(credential.storageCapability, stored.etag, pointer)) {
+    if (!await this.commitPointer(credential, stored.etag, pointer)) {
       throw new ShardedBoardStoreError('Antonina legacy board changed during migration', {
         status: 412,
         method: 'PUT',
@@ -2599,7 +2551,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       throw new ShardedBoardStoreError('Antonina board pointer does not match this credential');
     }
     const get = async (ref: string): Promise<unknown> => {
-      const stored = await this.getJson<unknown>(credential.storageCapability, ref);
+      const stored = await this.getJson<unknown>(credential, ref);
       if (stored === null) {
         throw new ShardedBoardStoreError(
           `Antonina pre-cutover object ${ref} is missing; the board cannot be imported`,
@@ -2805,7 +2757,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
           page: index + 1,
           messages: clone(pages[index]!),
         };
-        commentRefs.push(await this.writeShard(credential.storageCapability, page));
+        commentRefs.push(await this.writeShard(credential, page));
       }
       const snapshot: IssueSnapshot = {
         schemaVersion: SHARDED_BOARD_SCHEMA_VERSION,
@@ -2817,7 +2769,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         lastActivityAt: newestCommentOf(issue),
         commentRefs,
       };
-      const ref = await this.writeShard(credential.storageCapability, snapshot);
+      const ref = await this.writeShard(credential, snapshot);
       const page = Math.floor(issueIndex / DIRECTORY_PAGE_SIZE) + 1;
       const entries = directoryPages.get(page) ?? [];
       entries.push({ number: issue.number, ref });
@@ -2871,7 +2823,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         page: index + 1,
         entries: clone(feedPages[index]!),
       };
-      feedPageRefs.push(await this.writeShard(credential.storageCapability, page));
+      feedPageRefs.push(await this.writeShard(credential, page));
     }
 
     const meta: ShardedBoardMeta = {
@@ -3004,7 +2956,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         + `failed checks: ${checks.filter((check) => !check.equal).map((check) => check.name).join(', ')}`,
       );
     }
-    if (!await this.commitPointer(credential.storageCapability, pointerStored.etag, pointer)) {
+    if (!await this.commitPointer(credential, pointerStored.etag, pointer)) {
       throw new ShardedBoardStoreError(
         'Antonina board changed during import; nothing was published, re-run the import',
         { status: 412, method: 'PUT' },
@@ -3532,7 +3484,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         metaRef,
       };
       if (!await this.commitPointer(
-        credential.storageCapability,
+        credential,
         pointerStored.etag,
         nextPointer,
       )) {
@@ -3820,7 +3772,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         entries: [],
       };
     }
-    const stored = await this.requireJson<unknown>(credential.storageCapability, ref);
+    const stored = await this.requireJson<unknown>(credential, ref);
     const value = stored.value;
     if (!isRecord(value)
         || value.schemaVersion !== SHARDED_BOARD_SCHEMA_VERSION
@@ -3975,7 +3927,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     const entries: StoredFeedEntry[] = [];
     for (let page = meta.feedPageRefs.length; page >= 1 && entries.length < limit + 1; page -= 1) {
       const ref = meta.feedPageRefs[page - 1]!;
-      const stored = await this.requireJson<unknown>(credential.storageCapability, ref);
+      const stored = await this.requireJson<unknown>(credential, ref);
       if (!isRecord(stored.value) || !Array.isArray(stored.value.entries)) {
         throw new ShardedBoardStoreError('Antonina feed page is malformed');
       }

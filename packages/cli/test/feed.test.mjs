@@ -23,6 +23,7 @@ function client(server, options = {}) {
   let sequence = 0;
   return new BoardApi({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date('2026-09-25T00:00:00.000Z'),
     newId: () => `feed-${++sequence}`,
     ...options,

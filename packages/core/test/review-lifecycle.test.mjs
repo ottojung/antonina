@@ -19,6 +19,7 @@ function api(server) {
   let sequence = 0;
   return new BoardApi({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date('2026-10-02T22:00:00.000Z'),
     newId: () => `review-${++sequence}`,
   });
@@ -33,6 +34,7 @@ function api(server) {
 function readerApi(server, writer) {
   return new BoardApi({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date('2026-10-02T22:05:00.000Z'),
     newId: () => 'review-reader',
     trustAnchor: writer.getTrustAnchor(),
@@ -81,6 +83,7 @@ test('the blocker survives a fresh reader, so a restart is not a way around it',
   // reads through the sharded store rather than through the writer's memory.
   const reader = new BoardApi({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date('2026-10-02T22:05:00.000Z'),
     newId: () => 'review-reader',
     trustAnchor: writer.getTrustAnchor(),

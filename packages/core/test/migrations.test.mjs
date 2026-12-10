@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+
+import { grantDouble } from './grant-double.mjs';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -148,6 +150,7 @@ function fakeSkrynia(seed) {
       revision: 1,
     });
   }
+  const grant = grantDouble({ objects, requests: [] });
   const keyOf = (url) => decodeURIComponent(String(url).split('/').at(-1));
   const etagOf = (entry) => `"v${entry.revision}"`;
   const json = (value, status, etag) => new Response(JSON.stringify(value), {
@@ -157,9 +160,14 @@ function fakeSkrynia(seed) {
 
   return {
     capability,
+    programId: grant.programId,
+    grantToken: grant.token,
+    grantOptions: grant.options,
     capabilityOf: (key) => issued.get(key) ?? null,
     get signed() { return objects.get('board-v2')?.value ?? null; },
     async fetch(url, init = {}) {
+      const handled = await grant.handle(url, init);
+      if (handled !== null) return handled;
       const method = init.method ?? 'GET';
       const key = keyOf(url);
       const current = objects.get(key);
@@ -191,7 +199,7 @@ function fakeSkrynia(seed) {
         if (current === undefined) return new Response(null, { status: 404 });
         if (current.mode === 'immutable') return json({ error: 'immutable' }, 403);
         const headers = new Headers(init.headers);
-        if (current.capabilityHash !== null
+        if (current.capabilityHash != null
             && capabilityHash(headers.get('X-Skrynia-Capability') ?? '') !== current.capabilityHash) {
           return json({ error: 'invalid capability' }, 403);
         }
@@ -206,7 +214,7 @@ function fakeSkrynia(seed) {
       if (method === 'DELETE') {
         if (current === undefined) return new Response(null, { status: 404 });
         if (current.mode === 'immutable') return json({ error: 'immutable' }, 403);
-        if (current.capabilityHash !== null
+        if (current.capabilityHash != null
             && capabilityHash(new Headers(init.headers).get('X-Skrynia-Capability') ?? '') !== current.capabilityHash) {
           return json({ error: 'invalid capability' }, 403);
         }
@@ -221,8 +229,8 @@ function fakeSkrynia(seed) {
 async function openedStore() {
   const log = storedLog();
   const server = fakeSkrynia(log);
-  const store = new SignedBoardStore({ fetch: server.fetch.bind(server) });
-  const credential = await createBoardCredential(fixtureAnchor(), ROOT_KEY, server.capability);
+  const store = new SignedBoardStore({ fetch: server.fetch.bind(server), grant: server.grantOptions });
+  const credential = await createBoardCredential(fixtureAnchor(), ROOT_KEY, server.capability, server.grantOptions);
   return { store, server, credential, log };
 }
 
@@ -941,7 +949,7 @@ test('a legacy board that cannot be migrated is refused before anything is writt
   log.operations[0].payload.board.schemaVersion = migrations.CURRENT_PERSISTED_BOARD_VERSION + 1;
   const server = fakeSkrynia(log);
   const before = canonicalJson(server.signed);
-  const store = new SignedBoardStore({ fetch: server.fetch.bind(server) });
+  const store = new SignedBoardStore({ fetch: server.fetch.bind(server), grant: server.grantOptions });
   await assert.rejects(
     () => store.require(fixtureAnchor()),
     migrations.UnsupportedPersistedBoardVersionError,

@@ -21,6 +21,7 @@ function deterministicStore(server) {
   let id = 0;
   return new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     newId: () => `v3-comments-${++id}`,
     now: () => new Date('2026-09-28T18:00:00.000Z'),
   });

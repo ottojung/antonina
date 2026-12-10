@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+
+import { grantDouble } from './grant-double.mjs';
 import test from 'node:test';
 
 import { compareIssueActivity, issueLastActivityOf } from '../dist/api.js';
@@ -24,6 +26,7 @@ function fakeSkrynia() {
   const issued = new Map();
   const capability = 'a'.repeat(64);
   let mintCount = 0;
+  const grant = grantDouble({ objects, requests });
 
   function keyOf(url) {
     const parts = String(url).split('/');
@@ -38,8 +41,13 @@ function fakeSkrynia() {
     capability,
     requests,
     objects,
+    programId: grant.programId,
+    grantToken: grant.token,
+    grantOptions: grant.options,
     clearRequests() { requests.length = 0; },
     async fetch(url, init = {}) {
+      const handled = await grant.handle(url, init);
+      if (handled !== null) return handled;
       const method = init.method ?? 'GET';
       const key = keyOf(url);
       const body = init.body === undefined ? null : JSON.parse(String(init.body));
@@ -77,7 +85,7 @@ function fakeSkrynia() {
         if (current === undefined) return new Response(null, { status: 404 });
         if (current.mode === 'immutable') return jsonResponse({ error: 'immutable' }, 403);
         const headers = new Headers(init.headers);
-        if (current.capabilityHash !== null
+        if (current.capabilityHash != null
             && capabilityHash(headers.get('X-Skrynia-Capability') ?? '') !== current.capabilityHash) {
           return jsonResponse({ error: 'invalid capability' }, 403);
         }
@@ -94,7 +102,7 @@ function fakeSkrynia() {
         if (current === undefined) return new Response(null, { status: 404 });
         if (current.mode === 'immutable') return jsonResponse({ error: 'immutable' }, 403);
         const headers = new Headers(init.headers);
-        if (current.capabilityHash !== null
+        if (current.capabilityHash != null
             && capabilityHash(headers.get('X-Skrynia-Capability') ?? '') !== current.capabilityHash) {
           return jsonResponse({ error: 'invalid capability' }, 403);
         }
@@ -111,6 +119,7 @@ function deterministicStore(server) {
   let id = 0;
   return new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     newId: () => `v3-legacy-activity-${++id}`,
     now: () => new Date(COMMENTED),
   });

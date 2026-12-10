@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { SignedBoardStore } from '../dist/board-store.js';
 import { base64UrlEncode, canonicalBytes, sha256 } from '../dist/canonical.js';
+import { decodeGrantFrame, encodeGrantFrame } from '../dist/grant.js';
 import { fakeSkrynia } from './fake-skrynia.mjs';
 import { contractSkrynia } from './skrynia-contract.mjs';
 
@@ -16,7 +17,7 @@ import { contractSkrynia } from './skrynia-contract.mjs';
  * key the same way rather than guess at it.
  */
 async function resolve(server, credential, ref) {
-  const bytes = new TextEncoder().encode(credential.storageCapability + ':' + ref);
+  const bytes = new TextEncoder().encode(credential.addressSecret + ':' + ref);
   return server.objects.get('board-v3-' + base64UrlEncode(await sha256(bytes)))?.value ?? null;
 }
 
@@ -140,6 +141,7 @@ function makeStore(server, clock = makeClock(Date.UTC(2026, 8, 29, 12, 0, 0))) {
   let id = 0;
   const board = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: clock.now,
     newId: () => `v3-storage-test-${++id}`,
   });
@@ -273,20 +275,14 @@ test('every shard is reclaimable by any client holding only the board key', asyn
     payload: { number: 1, author: 'tester', body: 'reclaimable' },
   });
 
-  // The whole fix in one assertion, and the specific thing that went wrong
-  // before: the pre-fix model wrote every shard as `immutable`, a mode Skrynia
-  // has since dropped from the creation vocabulary and which now buys no
-  // protection at all, and a first attempt at the fix wrote them as
-  // `capability-write`, whose per-object capability no later client can present.
+  // Every shard is an ordinary grant object: its write authority is the shared
+  // grant token, not a per-object capability minted to one creating process.
   const modes = new Set(shards(server).map(([, entry]) => entry.mode));
-  assert.deepEqual([...modes], ['public-write']);
+  assert.deepEqual([...modes], ['grant']);
 
-  // A `capability-write` shard would be un-deletable in practice: Skrynia mints
-  // a fresh capability for that object and keeps only its hash, so the only
-  // value that authorizes the DELETE is the one the creating response returned,
-  // to a process that no longer exists. This asserts the property reclamation
-  // actually depends on -- a second store instance, holding nothing but the
-  // board credential, can delete a shard written by the first.
+  // This asserts the property reclamation actually depends on -- a second store
+  // instance, holding nothing but the board credential, can delete a shard
+  // written by the first.
   const stale = shards(server).map(([key]) => key);
   assert.ok(stale.length > 0);
   const second = makeStore(server, clock).board;
@@ -303,45 +299,38 @@ test('every shard is reclaimable by any client holding only the board key', asyn
   assert.ok(reclaimed.length > 0, 'a later client must be able to reclaim earlier shards');
 });
 
-test('the fake models Skrynia minting a fresh capability per capability-write object', async () => {
+test('the grant write token, not the shard-address secret, authorizes a mutation', async () => {
   const server = fakeSkrynia();
   const { board, credential } = await seed(server, 1);
 
-  // Guard on the double itself. If this ever stops holding, the growth numbers
-  // above are being produced by a server more permissive than the real one and
-  // the suite would be green for the wrong reason -- which is exactly the defect
-  // the real per-object capability semantics exposed.
-  const pointerCapability = server.capabilityOf('board-v2');
-  assert.ok(pointerCapability);
-  assert.notEqual(pointerCapability, server.capability);
+  // The address secret is the read/addressing secret. A credential that keeps
+  // it but carries a different write token can still open the board...
+  const wrongToken = { ...credential, grantToken: 'not-the-grant-token' };
+  const overview = await board.readOverview(wrongToken);
+  assert.equal(overview.issues.length, 1);
+  // ...but the grant refuses its mutation, and the refusal is never absorbed as
+  // a successful write.
+  await assert.rejects(
+    () => board.appendFast(wrongToken, {
+      kind: 'issue.comment',
+      payload: { number: 1, author: 'tester', body: 'must not land' },
+    }),
+    /refused.*invalid_grant_user_token|invalid_grant_user_token/,
+  );
 
-  const url = (key) => `${'https://example.invalid/_skrynia'}/store/antonina/${key}`;
-  // The minted capability authorizes its own object...
-  const ok = await server.fetch(url('board-v2'), {
-    method: 'PUT',
-    headers: { 'X-Skrynia-Capability': pointerCapability, 'If-Match': `"v${server.revision}"` },
-    body: JSON.stringify(server.signed),
-  });
-  assert.equal(ok.status, 200);
-  // ...and the board credential, which is that same value, is a different thing
-  // from the ambient capability the double also exposes.
-  const wrong = await server.fetch(url('board-v2'), {
-    method: 'DELETE',
-    headers: { 'X-Skrynia-Capability': server.capability },
-  });
-  assert.equal(wrong.status, 403);
-  // A capability-write object a client cannot name a capability for is left
-  // alone, so a wrong capability is a refusal and never a silent no-op.
-  assert.equal(server.objects.has('board-v2'), true);
+  // The other direction: the write token buys nothing on the read path, because
+  // shard locators are derived from the address secret alone.
+  const wrongAddress = { ...credential, addressSecret: 'b'.repeat(64) };
+  await assert.rejects(() => board.readOverview(wrongAddress), /board key|does not open/i);
 
-  // The board still works afterwards, which is the property that matters: the
-  // refusal above was the fake being right, not the store being broken.
+  // The real credential still works, so both refusals were the double being
+  // right rather than the store being broken.
   await board.appendFast(credential, {
     kind: 'issue.comment',
-    payload: { number: 1, author: 'tester', body: 'after the refusal' },
+    payload: { number: 1, author: 'tester', body: 'after the refusals' },
   });
-  const overview = await board.readOverview(credential);
-  assert.equal(overview.issues[0].messageCount, 1);
+  const after = await board.readOverview(credential);
+  assert.equal(after.issues[0].messageCount, 1);
 });
 
 test('a shard re-established by content addressing is not reclaimed', async () => {
@@ -791,15 +780,18 @@ test('no ref the current generation pins is ever reclaimed', async () => {
  */
 function refusingDeletes(server, status) {
   const attempts = { count: 0, keys: new Set() };
-  const keyOf = (url) => decodeURIComponent(String(url).split('/').at(-1));
   const fetchWithPolicy = async (url, init) => {
-    if (init?.method === 'DELETE' && String(url).includes('/board-v3-')) {
-      attempts.count += 1;
-      attempts.keys.add(keyOf(url));
-      return new Response(JSON.stringify({ error: 'refused' }), {
-        status,
-        headers: { 'Content-Type': 'application/json' },
-      });
+    const body = init?.body;
+    if (body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete') {
+        attempts.count += 1;
+        attempts.keys.add(String(header.key).replace(/^antonina\//, ''));
+        // A definitive grant refusal, not an HTTP failure: 403 has no benign
+        // cause on this path, while a missing object is the benign lost race.
+        const code = status === 404 ? 'object_not_found' : 'grant_operation_forbidden';
+        return new Response(encodeGrantFrame({ v: 1, ok: false, error: code }), { status: 200 });
+      }
     }
     return server.fetch(url, init);
   };
@@ -815,6 +807,7 @@ test('a server that refuses DELETE is counted, reported, and never silent', asyn
   const clock = { ms: Date.UTC(2026, 8, 29, 12, 0, 0) };
   const board = new SignedBoardStore({
     fetch: fetchWithPolicy,
+    grant: server.grantOptions,
     now: () => new Date((clock.ms += 1000) + (tick += 0)),
     newId: () => `refused-${++id}`,
   });
@@ -907,6 +900,7 @@ test('a delete that finds the object already gone is a goal state, not a refusal
   const clock = { ms: Date.UTC(2026, 8, 29, 12, 0, 0) };
   const board = new SignedBoardStore({
     fetch: fetchWithPolicy,
+    grant: server.grantOptions,
     now: () => new Date((clock.ms += 1000)),
     newId: () => `absent-${++id}`,
   });
@@ -1146,6 +1140,7 @@ test('an externally overwritten shard is detected when it is next rewritten', as
   let id = 0;
   const board = new SignedBoardStore({
     fetch: server.fetch.bind(server),
+    grant: server.grantOptions,
     now: () => new Date(Date.UTC(2026, 8, 29, 12, 0, (tick += 1))),
     newId: () => `overwrite-${++id}`,
   });
@@ -1218,7 +1213,7 @@ test('an externally overwritten shard is detected when it is next rewritten', as
 async function keyForRef(credential, ref) {
   const { createHash } = await import('node:crypto');
   const digest = createHash('sha256')
-    .update(credential.storageCapability + ':' + ref)
+    .update(credential.addressSecret + ':' + ref)
     .digest('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
@@ -1235,7 +1230,7 @@ async function resolveStored(server, credential, ref) {
 /**
  * The shard locator every write in this file goes through, as a predicate.
  *
- * A shard key is `board-v3-` + base64url(sha256(storageCapability + ':' + ref))
+ * A shard key is `board-v3-` + base64url(sha256(addressSecret + ':' + ref))
  * (board-v3-store.ts `locator`). The pointer is the one other key the store
  * addresses, and it is named `board-v2` -- which is why `shards()` above filters
  * on that exact string rather than on a prefix. Matching the shard prefix is
@@ -1272,12 +1267,15 @@ test('Antonina itself only ever POSTs a shard, and never replaces one in place',
   let tick = 0;
   let id = 0;
   const board = new SignedBoardStore({
-    fetch: (url, init = {}) => {
-      const method = (init.method ?? 'GET').toUpperCase();
-      const key = decodeURIComponent(String(url).split('/').pop() ?? '');
+    fetch: async (url, init = {}) => {
+      const response = await server.fetch(url, init);
+      const last = server.requests.at(-1);
+      const method = last?.method ?? (init.method ?? 'GET').toUpperCase();
+      const key = last?.key ?? decodeURIComponent(String(url).split('/').pop() ?? '');
       wire.push({ method, key });
-      return server.fetch(url, init);
+      return response;
     },
+    grant: server.grantOptions,
     now: () => new Date(Date.UTC(2026, 8, 29, 12, 0, (tick += 1))),
     newId: () => `no-put-${++id}`,
   });
@@ -1340,25 +1338,24 @@ test('Antonina itself only ever POSTs a shard, and never replaces one in place',
     + 'workload rather than a single incidental call',
   );
 
-  // The control. Anything other than GET or POST against a shard key is a
-  // replace, a partial update, or a delete this design does not perform.
+  // The control. A shard may be read (GET), created (POST) or reclaimed
+  // (DELETE). It is never replaced: no shard write is a modify.
   const forbidden = shardTraffic.filter(
-    (request) => request.method !== 'GET' && request.method !== 'POST',
+    (request) => !['GET', 'POST', 'DELETE'].includes(request.method),
   );
   assert.deepEqual(
     forbidden,
     [],
-    'Antonina must never write a shard by any means other than POST: on this '
-    + 'format a PUT to a shard key succeeds, so an in-place replace would be '
-    + 'silent and would break the property the whole retention design rests on',
+    'Antonina must never replace a shard in place: a shard is create-only or '
+    + 'deleted, and the pointer CAS is the only conditional modify in the format',
   );
   // Stated as a set as well, so the failure message names the methods that
   // appeared rather than only the offending requests.
-  assert.deepEqual(
-    shardMethods,
-    ['GET', 'POST'],
-    `shard keys were addressed with ${JSON.stringify(shardMethods)}; only GET `
-    + 'and POST are correct here, and the pointer CAS in `commitPointer` is the '
-    + 'one place `If-Match` belongs',
+  assert.equal(
+    shardMethods.includes('PUT'),
+    false,
+    `shard keys were addressed with ${JSON.stringify(shardMethods)}; a shard is `
+    + 'never replaced in place, and the pointer CAS in `commitPointer` is the one '
+    + 'place a conditional modify belongs',
   );
 });

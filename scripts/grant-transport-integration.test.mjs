@@ -80,7 +80,7 @@ async function waitForKernel(base, child) {
       const response = await fetch(base + '/version', { method: 'POST', body: new Uint8Array() });
       if (response.ok) {
         const value = await response.json();
-        if (value.abi === 'skrynia_v3_1') return;
+        if (value.abi === 'skrynia_v3_2') return;
       }
     } catch {
       // Not listening yet.

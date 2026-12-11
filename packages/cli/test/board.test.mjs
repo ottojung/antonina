@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fakeSkrynia } from '../../core/test/fake-skrynia.mjs';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -366,6 +366,9 @@ test('board CLI bootstraps initialization from the public program ID and a priva
   // A token file another user could read is refused before its contents are used.
   const publicFile = join(dir, 'public-token');
   writeFileSync(publicFile, server.grantToken, { mode: 0o644 });
+  // writeFileSync applies the process umask; pin 0644 so this stays a real
+  // group/world-readable case even when the suite runs under umask 077.
+  chmodSync(publicFile, 0o644);
   const refused = await run(
     ['initialize', '--program-id', server.programId, '--grant-token-file', publicFile],
     { createClient: () => client(fakeSkrynia(), { grant: undefined }) },

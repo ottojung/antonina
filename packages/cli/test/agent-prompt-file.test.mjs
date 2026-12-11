@@ -1,7 +1,7 @@
 // Prompt-file transport: the CLI boundary accepts a path or stdin, never a
 // 250 KiB prompt in argv or env. No ambient Antonina state is touched here.
 import assert from 'node:assert/strict';
-import { closeSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
@@ -19,6 +19,9 @@ after(() => rmSync(root, { recursive: true, force: true }));
 function file(name, bytes, mode = 0o600) {
   const path = join(root, name);
   writeFileSync(path, bytes, { mode });
+  // writeFileSync applies the process umask to `mode` at creation; pin the
+  // exact mode so the world-readable refusal case cannot silently become 0600.
+  chmodSync(path, mode);
   return path;
 }
 

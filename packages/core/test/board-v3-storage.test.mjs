@@ -778,6 +778,40 @@ test('a quota-refused write pins a shard a newer generation re-introduced', asyn
 
 
 
+test('a quota retry accepts a shard a rival writer created meanwhile', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 1, 1000);
+
+  // Enough generations that the reclaim that follows the refusal has material
+  // outside the window to free.
+  for (let index = 0; index < 4; index += 1) {
+    await board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: `revision ${index}` },
+    });
+  }
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  // The first create is refused for quota, and a rival writer lands the very
+  // same content-addressed shard before the retry: the retry answers
+  // object_exists for an object that is already correct.
+  let refused = 0;
+  server.beforeCreate = ({ key }) => {
+    if (refused > 0) return null;
+    refused += 1;
+    const body = server.requests.at(-1).body;
+    server.objects.set(key, { value: body, mode: 'grant', revision: 1 });
+    return 'grant_quota_exceeded';
+  };
+
+  await board.appendFast(credential, {
+    kind: 'issue.edit',
+    payload: { number: 1, title: 'Issue 1', body: 'after the quota refusal' },
+  });
+  server.beforeCreate = null;
+  assert.equal(refused, 1, 'the fake must have refused exactly one create');
+});
+
 test('repeated create/comment/delete cycles do not grow the store', async () => {
   const server = fakeSkrynia();
   const { board, credential } = await seed(server, 3);

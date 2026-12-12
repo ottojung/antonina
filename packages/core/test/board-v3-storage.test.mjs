@@ -137,10 +137,10 @@ function makeClock(startMs, stepMs = MINUTE_MS) {
  * against the writer's own clock, so a second store on a fresh clock would be
  * reading a board whose metas are from the future and would reclaim nothing.
  */
-function makeStore(server, clock = makeClock(Date.UTC(2026, 8, 29, 12, 0, 0))) {
+function makeStore(server, clock = makeClock(Date.UTC(2026, 8, 29, 12, 0, 0)), fetchImpl = null) {
   let id = 0;
   const board = new SignedBoardStore({
-    fetch: server.fetch.bind(server),
+    fetch: fetchImpl ?? server.fetch.bind(server),
     grant: server.grantOptions,
     now: clock.now,
     newId: () => `v3-storage-test-${++id}`,
@@ -605,6 +605,136 @@ test('a superseded shard survives the window and then goes, and the window is ti
     shards(server).length <= 40,
     `five edits left ${shards(server).length} objects; the window is not closing`,
   );
+});
+
+test('a quota-refused write reclaims the retention chain instead of deadlocking', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 1, 1000);
+
+  const snapshotRef = async () => {
+    const pointer = server.objects.get('board-v2').value;
+    const meta = await resolve(server, credential, pointer.metaRef);
+    for (const page of meta.directoryRefs) {
+      if (page === null) continue;
+      const directory = await resolve(server, credential, page);
+      const entry = directory?.entries.find((candidate) => candidate.number === '1');
+      if (entry !== undefined) return entry.ref;
+    }
+    return null;
+  };
+
+  // Enough generations that the chain has material outside the window, and a
+  // clock jump so that a reclamation is allowed to touch them.
+  const history = [await snapshotRef()];
+  for (let index = 0; index < 4; index += 1) {
+    await board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: `revision ${index}` },
+    });
+    history.push(await snapshotRef());
+  }
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  // The namespace refuses the first new shard of the next commit, exactly as a
+  // full namespace does, and accepts everything after the reclamation.
+  let refused = 0;
+  server.beforeCreate = () => {
+    if (refused > 0) return null;
+    refused += 1;
+    return 'grant_quota_exceeded';
+  };
+
+  await board.appendFast(credential, {
+    kind: 'issue.edit',
+    payload: { number: 1, title: 'Issue 1', body: 'after the quota refusal' },
+  });
+  server.beforeCreate = null;
+
+  assert.equal(refused, 1, 'the fake must have refused exactly one create');
+  assert.equal(
+    await resolve(server, credential, history[0]),
+    null,
+    'the oldest superseded ref must have been reclaimed to make room',
+  );
+
+  // The commit's own generation is intact: every ref the live meta pins resolves.
+  const liveMeta = await resolve(server, credential, server.objects.get('board-v2').value.metaRef);
+  for (const ref of await closureOf(server, credential, liveMeta)) {
+    assert.notEqual(await resolve(server, credential, ref), null, `live ref reclaimed: ${ref}`);
+  }
+});
+
+test('a quota reclaim never runs against a base a concurrent commit replaced', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 1, 1000);
+  const firstDirectoryRef = async () => {
+    const pointer = server.objects.get('board-v2').value;
+    const meta = await resolve(server, credential, pointer.metaRef);
+    return meta.directoryRefs[0];
+  };
+
+  // Deletes are refused only while the concurrent write runs, so its own sweep
+  // cannot cut the retention chain before the stale reclaim would walk it.
+  let refuseDeletes = false;
+  const fetchWithPolicy = async (url, init) => {
+    const body = init?.body;
+    if (refuseDeletes && body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete') {
+        return new Response(
+          encodeGrantFrame({ v: 1, ok: false, error: 'grant_operation_forbidden' }),
+          { status: 200 },
+        );
+      }
+    }
+    return server.fetch(url, init);
+  };
+
+  const d1 = await firstDirectoryRef();
+  // Adding issue 2 supersedes D1 ...
+  await board.appendFast(credential, {
+    kind: 'issue.create',
+    payload: { number: '2', title: 'Issue 2', body: 'two' },
+  });
+  // ... and a commit that leaves the directory alone makes it the base's
+  // retained predecessor, so the pre-commit walk would process the generation
+  // that superseded D1.
+  await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: ['2', '1'] } });
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  const concurrent = makeStore(server, clock, fetchWithPolicy);
+  let fired = false;
+  server.beforeCreate = async () => {
+    if (fired) return null;
+    fired = true;
+    refuseDeletes = true;
+    try {
+      // Deleting issue 2 restores the exact one-entry directory D1: a newer
+      // generation now pins the very ref an older one superseded.
+      await concurrent.board.appendFast(credential, { kind: 'issue.delete', payload: { number: 2 } });
+    } finally {
+      refuseDeletes = false;
+    }
+    return 'grant_quota_exceeded';
+  };
+  let error = null;
+  try {
+    await board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: 'after the refusal' },
+    });
+  } catch (caught) {
+    error = caught;
+  }
+  server.beforeCreate = null;
+
+  assert.equal(fired, true, 'the concurrent commit must have run');
+  assert.notEqual(
+    await resolve(server, credential, d1),
+    null,
+    'the concurrent generation re-pinned D1, so the reclaim must not delete it',
+  );
+  assert.equal(error?.code, 'grant_quota_exceeded');
 });
 
 

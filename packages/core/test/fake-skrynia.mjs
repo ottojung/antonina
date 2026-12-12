@@ -27,6 +27,7 @@ export function fakeSkrynia() {
   const requests = [];
   const issued = new Map();
   let beforePut = null;
+  let beforeCreate = null;
   let minted = 0;
   const grant = grantDouble({
     objects,
@@ -38,6 +39,7 @@ export function fakeSkrynia() {
         await hook();
       }
     },
+    beforeCreate: async (info) => (beforeCreate ? beforeCreate(info) : null),
   });
 
   function keyOf(url) {
@@ -82,6 +84,12 @@ export function fakeSkrynia() {
     },
     get revision() { return boardEntry()?.revision ?? 0; },
     set beforePut(value) { beforePut = value; },
+    /**
+     * Refuse the next creates for quota. The hook receives `{ key, bytes }` and
+     * returns a grant error code (or null); it stays installed until the test
+     * replaces it, so a test can count the refusals it caused.
+     */
+    set beforeCreate(value) { beforeCreate = value; },
     /**
      * The capability Skrynia issued for an object, as its creating response
      * reported it. A test that needs to act on a `capability-write` object uses

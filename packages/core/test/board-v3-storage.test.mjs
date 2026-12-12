@@ -737,6 +737,45 @@ test('a quota reclaim never runs against a base a concurrent commit replaced', a
   assert.equal(error?.code, 'grant_quota_exceeded');
 });
 
+test('a quota-refused write pins a shard a newer generation re-introduced', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 3, 1000);
+
+  const liveMeta = async () => resolve(server, credential, server.objects.get('board-v2').value.metaRef);
+
+  // A -> B -> A on the queue page: its content has no timestamp, so reordering
+  // back re-introduces the exact ref the middle generation superseded.
+  const originalQueue = (await liveMeta()).queueRef;
+  await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: [2, 1, 3] } });
+  await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: [1, 2, 3] } });
+  assert.equal(
+    (await liveMeta()).queueRef,
+    originalQueue,
+    'the reorder back must re-introduce the original queue ref',
+  );
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  let refused = 0;
+  server.beforeCreate = () => {
+    if (refused > 0) return null;
+    refused += 1;
+    return 'grant_quota_exceeded';
+  };
+  await board.appendFast(credential, {
+    kind: 'issue.comment',
+    payload: { number: 1, author: 'tester', body: 'after the quota refusal' },
+  });
+  server.beforeCreate = null;
+
+  assert.equal(refused, 1, 'the fake must have refused exactly one create');
+  assert.equal((await liveMeta()).queueRef, originalQueue, 'the live queue ref must still be the pointer');
+  assert.notEqual(
+    await resolve(server, credential, originalQueue),
+    null,
+    'the re-introduced live queue ref must not be reclaimed as superseded',
+  );
+});
+
 
 
 test('repeated create/comment/delete cycles do not grow the store', async () => {

@@ -58,6 +58,7 @@ export function grantDouble({
   programId = GRANT_PROGRAM_ID,
   token: initialToken = GRANT_TOKEN,
   beforeMutation = null,
+  beforeCreate = null,
 }) {
   const bytesOf = (entry) => textEncoder.encode(JSON.stringify(entry.value));
   const shaOf = (entry) => digest(bytesOf(entry));
@@ -104,6 +105,13 @@ export function grantDouble({
         if (header.token !== token) return failure('invalid_grant_user_token');
         if (op === 'create') {
           if (entry !== undefined) return failure('object_exists');
+          // A hook models a namespace that refuses a create for quota. It runs
+          // before the object exists, exactly like the real check, and returns
+          // the grant error code to answer with (or null to accept).
+          if (beforeCreate) {
+            const refusal = await beforeCreate({ key, bytes: body.length });
+            if (refusal) return failure(refusal);
+          }
           objects.set(key, { value: bodyValue, mode: 'grant', revision: 1 });
           const bytes = bytesOf(objects.get(key));
           return success({ bytes: bytes.length, sha256: digest(bytes) });

@@ -1340,6 +1340,25 @@ export class ShardedBoardStore {
    * condition that makes deletion unsafe.
    */
   private writtenRefs = new Set<string>();
+  /**
+   * The generation the attempt in flight started from, or null outside an
+   * append.
+   *
+   * A commit that runs out of namespace quota has written nothing durable yet:
+   * its shards are unreferenced until the pointer CAS succeeds. The generation
+   * this attempt read is still the pointer's, so its retention chain is the one
+   * a pre-commit reclamation may walk -- exactly the chain the post-commit sweep
+   * would walk a moment later, and under the same age rule.
+   */
+  private commitBase: ShardedBoardMeta | null = null;
+  /**
+   * Whether this attempt has already tried a pre-commit reclamation.
+   *
+   * One try per attempt, not one per failed shard: reclamation frees a bounded
+   * amount, and asking again after it reclaimed everything eligible would only
+   * repeat the same walk for every remaining write.
+   */
+  private reclaimedForWrite = false;
   private lastSweep: BoardSweepReport = {
     revision: null,
     skipped: false,
@@ -1496,6 +1515,21 @@ export class ShardedBoardStore {
       if (error instanceof GrantError && error.transport) {
         const current = await this.getJson<unknown>(credential, ref).catch(() => null);
         if (current !== null && await shardRef(current.value) === ref) return ref;
+      }
+      // The namespace is full. A commit is the only thing that reclaims, so a
+      // full namespace is a deadlock: every commit fails on a shard write and
+      // the sweep that would make room runs only after a commit. Walking the
+      // retention chain here -- before anything durable has been written -- is
+      // the same reclamation the post-commit sweep performs, against the same
+      // pointer generation, so it cannot delete what the live board pins.
+      if (error instanceof GrantError && error.code === 'grant_quota_exceeded'
+          && await this.reclaimForWrite(credential)) {
+        try {
+          await client.create(credential.grantToken, key, bytes);
+          return ref;
+        } catch (retryError) {
+          throw this.grantFailure(retryError, 'create', ref);
+        }
       }
       throw this.grantFailure(error, 'create', ref);
     }
@@ -2295,8 +2329,15 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
   ): Promise<{ outcome: ReclaimOutcome; eligible: boolean }> {
     const outcome: ReclaimOutcome = { deleted: 0, absent: 0, refused: 0, error: 0 };
     // What must survive whatever the recorded lists say: what this commit wrote,
-    // and everything a generation after a recorded one wrote again.
+    // everything the generation being swept against pins, and everything a
+    // generation after a recorded one wrote again. The committed generation's
+    // own refs are included because this walk is also reachable before the
+    // commit (a full namespace), when `committed` is the generation the pointer
+    // still names rather than the one this attempt will write: after a commit
+    // they are the same set, and before one it is the only thing that keeps the
+    // live generation's shards out of the delete set.
     const pinnedAgain = new Set<string>(this.writtenRefs);
+    for (const ref of committed.introducedRefs) pinnedAgain.add(ref);
     let cursor = committed.retainsMetaRef;
     // The depth floor, before the age rule gets a say: a generation this recent is
     // never a candidate however old its timestamp claims to be.
@@ -2324,6 +2365,64 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       cursor = meta.retainsMetaRef;
     }
     return { outcome, eligible };
+  }
+
+  /**
+   * Reclaims the retention chain of the generation this attempt started from,
+   * once, because a shard write was refused for quota.
+   *
+   * This is the *same* walk as the post-commit sweep, with the generation the
+   * pointer still names in place of the one the commit would have written. The
+   * age rule, the depth floor and the content-addressed pin set are unchanged;
+   * nothing here decides eligibility itself. It returns whether anything was
+   * actually deleted, which is the only case where retrying the write can
+   * succeed -- a namespace that is full of live content stays full.
+   *
+   * Never throws: the write that triggered it is already failing, and a
+   * reclamation failure must not replace that error with a different one.
+   */
+  private async reclaimForWrite(credential: BoardCredential): Promise<boolean> {
+    if (this.commitBase === null || this.reclaimedForWrite) return false;
+    this.reclaimedForWrite = true;
+    const base = this.commitBase;
+    // A concurrent commit may have replaced `base` since this attempt read it.
+    // The pin set below is built from `base` and the generations older than it;
+    // it says nothing about a generation newer than `base`, which may have
+    // re-introduced a ref an older generation superseded (the A -> B -> A edit).
+    // Reclaiming against a stale base could therefore delete a ref the live
+    // board pins, so only walk the chain while the pointer still names the
+    // generation this attempt started from. A moved pointer is not retried
+    // here: the write is already failing and the next attempt starts fresh.
+    const pointerStored = await this.readPointer();
+    if (pointerStored === null
+        || pointerStored.value.revision !== base.revision
+        || pointerStored.value.head !== base.head) return false;
+    try {
+      const { outcome } = await this.reclaimOutsideWindow(credential, base);
+      this.lastSweep = {
+        revision: base.revision,
+        skipped: false,
+        reclaimed: outcome.deleted,
+        retained: outcome.absent + outcome.refused + outcome.error,
+        refused: outcome.refused,
+        failed: outcome.error,
+        at: this.now().toISOString(),
+        error: null,
+      };
+      return outcome.deleted > 0;
+    } catch (error) {
+      this.lastSweep = {
+        revision: base.revision,
+        skipped: false,
+        reclaimed: 0,
+        retained: 1,
+        refused: 0,
+        failed: 1,
+        at: this.now().toISOString(),
+        error: error instanceof Error ? error.message : String(error),
+      };
+      return false;
+    }
   }
 
 
@@ -3184,6 +3283,10 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         ? await this.readMutationBundle(credential, pointer)
         : await this.readBundle(credential, pointer);
       if (bundle.state.deleted) throw new ShardedBoardStoreError('Antonina board has been deleted');
+      // The generation a pre-commit reclamation may walk if a write is refused
+      // for quota, and a fresh "not tried yet" for this attempt.
+      this.commitBase = bundle.meta;
+      this.reclaimedForWrite = false;
 
       const rawPayload = typeof request.payload === 'function'
         ? request.payload(clone(bundle.state))
@@ -3496,6 +3599,8 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         continue;
       }
       await this.sweepAfterCommit(credential, meta);
+      this.commitBase = null;
+      this.reclaimedForWrite = false;
       return {
         log: null,
         state: candidate,
@@ -3503,6 +3608,8 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       };
     }
 
+    this.commitBase = null;
+    this.reclaimedForWrite = false;
     throw new ShardedBoardStoreError('Antonina board changed too often; mutation was not committed');
   }
 

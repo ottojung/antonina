@@ -664,6 +664,48 @@ test('a quota-refused write reclaims the retention chain instead of deadlocking'
   }
 });
 
+test('a quota-refused write stays failed when nothing is reclaimable', async () => {
+  const server = fakeSkrynia();
+  const { board, credential } = await seed(server, 1, 1000);
+
+  // A retention chain exists, but every generation is still inside the
+  // window, so the pre-commit walk has nothing eligible to delete.
+  for (let index = 0; index < 3; index += 1) {
+    await board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: `revision ${index}` },
+    });
+  }
+  const before = new Set(server.objects.keys());
+
+  let refused = 0;
+  let creates = 0;
+  server.beforeCreate = () => {
+    creates += 1;
+    if (refused > 0) return null;
+    refused += 1;
+    return 'grant_quota_exceeded';
+  };
+  let error = null;
+  try {
+    await board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: 'after the quota refusal' },
+    });
+  } catch (caught) {
+    error = caught;
+  }
+  server.beforeCreate = null;
+
+  assert.equal(refused, 1, 'the fake must have refused exactly one create');
+  assert.equal(creates, 1, 'a reclaim that freed nothing must not be retried');
+  assert.equal(error?.code, 'grant_quota_exceeded', 'the original refusal must surface unchanged');
+  for (const key of before) {
+    assert.ok(server.objects.has(key), `nothing may be deleted when nothing is reclaimable: ${key}`);
+  }
+  assert.equal((await board.getIssue(credential, '1'))?.body, 'revision 2');
+});
+
 test('a quota reclaim never runs against a base a concurrent commit replaced', async () => {
   const server = fakeSkrynia();
   const { board, credential, clock } = await seed(server, 1, 1000);

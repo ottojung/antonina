@@ -2348,12 +2348,26 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
    * a failed write, and one object the server *refused* must not abort the rest --
    * which would turn a single refusal into every superseded object of the mutation
    * being left behind too.
+   *
+   * The walk refuses to start on a stale base. Its pin set is built from
+   * `committed` and the generations older than it, so a generation committed
+   * after `committed` is invisible to it -- and that generation may have
+   * re-introduced a ref an older one superseded (the A -> B -> A edit). Deleting
+   * against a base the pointer no longer names could therefore remove a shard
+   * the live board pins. Not reclaiming is a leak and the next commit sweeps
+   * again, so a moved pointer skips the walk rather than risking the board.
    */
   private async reclaimOutsideWindow(
     credential: BoardCredential,
     committed: ShardedBoardMeta,
   ): Promise<{ outcome: ReclaimOutcome; eligible: boolean }> {
     const outcome: ReclaimOutcome = { deleted: 0, absent: 0, refused: 0, error: 0 };
+    const pointerStored = await this.readPointer();
+    if (pointerStored === null
+        || pointerStored.value.revision !== committed.revision
+        || pointerStored.value.head !== committed.head) {
+      return { outcome, eligible: false };
+    }
     // What must survive whatever the recorded lists say: what this commit wrote,
     // everything the generation being swept against pins, and everything a
     // generation after a recorded one wrote again. The committed generation's
@@ -2411,18 +2425,11 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     if (this.commitBase === null || this.reclaimedForWrite) return false;
     this.reclaimedForWrite = true;
     const base = this.commitBase;
-    // A concurrent commit may have replaced `base` since this attempt read it.
-    // The pin set below is built from `base` and the generations older than it;
-    // it says nothing about a generation newer than `base`, which may have
-    // re-introduced a ref an older generation superseded (the A -> B -> A edit).
-    // Reclaiming against a stale base could therefore delete a ref the live
-    // board pins, so only walk the chain while the pointer still names the
-    // generation this attempt started from. A moved pointer is not retried
-    // here: the write is already failing and the next attempt starts fresh.
-    const pointerStored = await this.readPointer();
-    if (pointerStored === null
-        || pointerStored.value.revision !== base.revision
-        || pointerStored.value.head !== base.head) return false;
+    // The walk verifies the pointer still names `base` before it deletes
+    // anything: a concurrent commit may have replaced it since this attempt
+    // read it, and the pin set says nothing about a generation newer than
+    // `base`. A moved pointer is not retried here -- the write is already
+    // failing and the next attempt starts fresh.
     try {
       const { outcome } = await this.reclaimOutsideWindow(credential, base);
       this.lastSweep = {

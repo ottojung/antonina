@@ -1604,3 +1604,150 @@ test('Antonina itself only ever POSTs a shard, and never replaces one in place',
     + 'place a conditional modify belongs',
   );
 });
+
+// A commit that lands during the retention walk can re-introduce a ref an
+// older generation superseded (A -> B -> A). The walk's pin set cannot see
+// that generation, so it must notice the moved pointer and restore what it
+// deleted. These two tests cover the post-commit sweep and the pre-commit
+// quota reclaim.
+
+test('a post-commit sweep that races a commit does not delete a re-introduced ref', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 3, 1000);
+  const liveMeta = async () => resolve(server, credential, server.objects.get('board-v2').value.metaRef);
+  const originalQueue = (await liveMeta()).queueRef;
+  for (const order of [[2, 1, 3], [2, 3, 1], [3, 2, 1]]) {
+    await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: order } });
+  }
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  const targetKey = 'antonina/board-v3-'
+    + base64UrlEncode(await sha256(new TextEncoder().encode(credential.addressSecret + ':' + originalQueue)));
+
+  let fired = false;
+  let refuseDeletes = false;
+  const concurrent = makeStore(server, clock, async (url, init) => {
+    const body = init?.body;
+    if (refuseDeletes && body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete') {
+        return new Response(
+          encodeGrantFrame({ v: 1, ok: false, error: 'grant_operation_forbidden' }),
+          { status: 200 },
+        );
+      }
+    }
+    return server.fetch(url, init);
+  });
+
+  const raceFetch = async (url, init) => {
+    const body = init?.body;
+    if (!fired && body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete' && header.key === targetKey) {
+        fired = true;
+        refuseDeletes = true;
+        try {
+          await concurrent.board.appendFast(credential, {
+            kind: 'queue.reorder', payload: { numbers: [1, 2, 3] },
+          });
+        } finally {
+          refuseDeletes = false;
+        }
+      }
+    }
+    return server.fetch(url, init);
+  };
+  const racing = makeStore(server, clock, raceFetch);
+
+  await racing.board.appendFast(credential, {
+    kind: 'issue.edit', payload: { number: 1, title: 'Issue 1', body: 'the commit that sweeps' },
+  });
+
+  assert.equal(fired, true, 'the concurrent commit must run during the sweep walk');
+  assert.equal((await liveMeta()).queueRef, originalQueue, 'the concurrent generation re-pins the original queue');
+  assert.notEqual(
+    await resolve(server, credential, originalQueue),
+    null,
+    'a ref the concurrent generation re-pinned must not be deleted by the in-flight sweep',
+  );
+});
+
+test('a quota reclaim that races a commit does not delete a re-introduced ref', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 3, 1000);
+  const liveMeta = async () => resolve(server, credential, server.objects.get('board-v2').value.metaRef);
+  const originalQueue = (await liveMeta()).queueRef;
+  for (const order of [[2, 1, 3], [2, 3, 1], [3, 2, 1]]) {
+    await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: order } });
+  }
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  const targetKey = 'antonina/board-v3-'
+    + base64UrlEncode(await sha256(new TextEncoder().encode(credential.addressSecret + ':' + originalQueue)));
+
+  let fired = false;
+  let refuseDeletes = false;
+  const concurrent = makeStore(server, clock, async (url, init) => {
+    const body = init?.body;
+    if (refuseDeletes && body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete') {
+        return new Response(
+          encodeGrantFrame({ v: 1, ok: false, error: 'grant_operation_forbidden' }),
+          { status: 200 },
+        );
+      }
+    }
+    return server.fetch(url, init);
+  });
+
+  const raceFetch = async (url, init) => {
+    const body = init?.body;
+    if (!fired && body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete' && header.key === targetKey) {
+        fired = true;
+        refuseDeletes = true;
+        try {
+          await concurrent.board.appendFast(credential, {
+            kind: 'queue.reorder', payload: { numbers: [1, 2, 3] },
+          });
+        } finally {
+          refuseDeletes = false;
+        }
+      }
+    }
+    return server.fetch(url, init);
+  };
+  const racing = makeStore(server, clock, raceFetch);
+
+  let refused = 0;
+  server.beforeCreate = () => {
+    if (refused > 0) return null;
+    refused += 1;
+    return 'grant_quota_exceeded';
+  };
+  // Restoring what the walk deleted puts the namespace back where it was, so
+  // the retried create may be refused again. The error is the original quota
+  // refusal; the property under test is that the live board did not lose a
+  // shard, not that the write suddenly found room.
+  let appendError = null;
+  try {
+    await racing.board.appendFast(credential, {
+      kind: 'issue.comment', payload: { number: 1, author: 'tester', body: 'during the walk' },
+    });
+  } catch (error) {
+    appendError = error;
+  }
+  server.beforeCreate = null;
+  assert.ok(appendError === null || appendError.code === 'grant_quota_exceeded');
+
+  assert.equal(fired, true, 'the concurrent commit must run during the reclaim walk');
+  assert.equal((await liveMeta()).queueRef, originalQueue, 'the concurrent generation re-pins the original queue');
+  assert.notEqual(
+    await resolve(server, credential, originalQueue),
+    null,
+    'a ref the concurrent generation re-pinned must not be deleted by the in-flight walk',
+  );
+});

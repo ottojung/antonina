@@ -1586,7 +1586,11 @@ export class ShardedBoardStore {
    * committed, so a failure here is a leak, never a lost write, and it is
    * reported rather than thrown.
    */
-  private async deleteShard(credential: BoardCredential, ref: string): Promise<DeleteOutcome> {
+  private async deleteShard(
+    credential: BoardCredential,
+    ref: string,
+    onDeleted?: (ref: string, bytes: Uint8Array) => void,
+  ): Promise<DeleteOutcome> {
     const key = grantKey(await this.locator(credential.addressSecret, ref));
     const client = this.grant(credential.programId);
     for (let attempt = 1; attempt <= RECLAIM_DELETE_ATTEMPTS; attempt += 1) {
@@ -1608,6 +1612,10 @@ export class ShardedBoardStore {
       if (await shardRef(stored) !== ref) return 'refused';
       try {
         await client.delete(credential.grantToken, key, current.sha256);
+        // The caller may need to undo this delete if the pointer moved under
+        // the walk. The bytes are handed over only after the CAS delete
+        // succeeded, so nothing is recorded that is still on the server.
+        onDeleted?.(ref, current.value);
         return 'deleted';
       } catch (error) {
         if (error instanceof GrantError) {
@@ -2352,8 +2360,37 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
   private async reclaimOutsideWindow(
     credential: BoardCredential,
     committed: ShardedBoardMeta,
-  ): Promise<{ outcome: ReclaimOutcome; eligible: boolean }> {
+  ): Promise<{ outcome: ReclaimOutcome; eligible: boolean; aborted: boolean }> {
     const outcome: ReclaimOutcome = { deleted: 0, absent: 0, refused: 0, error: 0 };
+    // Every object this walk deletes, with the exact bytes it read. A commit
+    // that lands during the walk is invisible to the pin set below, so if the
+    // pointer moves the walk restores what it removed and stops.
+    const deleted: Array<{ ref: string; bytes: Uint8Array }> = [];
+    const remember = (ref: string, bytes: Uint8Array): void => { deleted.push({ ref, bytes }); };
+    // The pin set is built from `committed` and the generations older than it.
+    // A generation committed after `committed` is invisible to it and may have
+    // re-introduced a ref an older one superseded (the A -> B -> A edit), so a
+    // moved pointer aborts the walk rather than risking a shard the live board
+    // pins. The check is repeated around every delete batch: the first one
+    // rejects an already-stale base, and the later ones catch a commit that
+    // lands while the walk is running.
+    const pointerNamesCommitted = async (): Promise<boolean> => {
+      try {
+        const pointerStored = await this.readPointer();
+        return pointerStored !== null
+          && pointerStored.value.revision === committed.revision
+          && pointerStored.value.head === committed.head;
+      } catch {
+        return false;
+      }
+    };
+    let eligible = false;
+    const abort = async (): Promise<{ outcome: ReclaimOutcome; eligible: boolean; aborted: boolean }> => {
+      const restored = await this.restoreDeleted(credential, deleted);
+      outcome.deleted = Math.max(0, outcome.deleted - restored);
+      return { outcome, eligible, aborted: true };
+    };
+    if (!await pointerNamesCommitted()) return { outcome, eligible: false, aborted: true };
     // What must survive whatever the recorded lists say: what this commit wrote,
     // everything the generation being swept against pins, and everything a
     // generation after a recorded one wrote again. The committed generation's
@@ -2369,28 +2406,70 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     // never a candidate however old its timestamp claims to be.
     for (let kept = 1; cursor !== null && kept < RETAINED_GENERATIONS; kept += 1) {
       const meta = await this.readAncestorMeta(credential, cursor);
-      if (meta === null) return { outcome, eligible: false };
+      if (meta === null) return { outcome, eligible: false, aborted: false };
       for (const ref of meta.introducedRefs) pinnedAgain.add(ref);
       cursor = meta.retainsMetaRef;
     }
-    let eligible = false;
     for (let depth = 0; cursor !== null && depth < RETAINED_GENERATION_WALK_LIMIT; depth += 1) {
       const meta = await this.readAncestorMeta(credential, cursor);
       if (meta === null) break;
       if (this.outsideRetentionWindow(meta)) {
         eligible = true;
+        if (!await pointerNamesCommitted()) return abort();
         for (const ref of new Set(meta.supersededRefs)) {
           if (pinnedAgain.has(ref)) continue;
-          outcome[await this.deleteShard(credential, ref)] += 1;
+          outcome[await this.deleteShard(credential, ref, remember)] += 1;
         }
-        outcome[await this.deleteShard(credential, cursor)] += 1;
+        outcome[await this.deleteShard(credential, cursor, remember)] += 1;
+        if (!await pointerNamesCommitted()) return abort();
       }
       // After processing, not before: what this generation wrote says nothing
       // about whether the refs IT superseded are still pinned by a newer one.
       for (const ref of meta.introducedRefs) pinnedAgain.add(ref);
       cursor = meta.retainsMetaRef;
     }
-    return { outcome, eligible };
+    if (!await pointerNamesCommitted()) return abort();
+    return { outcome, eligible, aborted: false };
+  }
+
+  /**
+   * Puts back every object a reclaim walk deleted, exact bytes and all.
+   *
+   * Only reached when the pointer moved under the walk: the generation that
+   * landed may pin a ref the walk removed, and a missing shard under a live
+   * pointer is a broken board. Restoring is content-addressed and idempotent,
+   * so an object a concurrent writer already put back is a success, not a
+   * collision. Returns how many objects are confirmed present again.
+   */
+  private async restoreDeleted(
+    credential: BoardCredential,
+    deleted: Array<{ ref: string; bytes: Uint8Array }>,
+  ): Promise<number> {
+    let restored = 0;
+    for (const item of [...deleted].reverse()) {
+      if (await this.restoreShard(credential, item.ref, item.bytes)) restored += 1;
+    }
+    return restored;
+  }
+
+  /** Re-creates one deleted shard under its ref, verifying any existing object. */
+  private async restoreShard(
+    credential: BoardCredential,
+    ref: string,
+    bytes: Uint8Array,
+  ): Promise<boolean> {
+    const key = grantKey(await this.locator(credential.addressSecret, ref));
+    const client = this.grant(credential.programId);
+    try {
+      await client.create(credential.grantToken, key, bytes);
+      return true;
+    } catch (error) {
+      try {
+        return await this.resolveCreateRefusal(credential, ref, error) !== null;
+      } catch {
+        return false;
+      }
+    }
   }
 
   /**
@@ -2424,7 +2503,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         || pointerStored.value.revision !== base.revision
         || pointerStored.value.head !== base.head) return false;
     try {
-      const { outcome } = await this.reclaimOutsideWindow(credential, base);
+      const { outcome, aborted } = await this.reclaimOutsideWindow(credential, base);
       this.lastSweep = {
         revision: base.revision,
         skipped: false,
@@ -2435,7 +2514,9 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         at: this.now().toISOString(),
         error: null,
       };
-      return outcome.deleted > 0;
+      // A walk aborted because a commit landed may have restored what it
+      // deleted; retrying the write then would only race that commit again.
+      return outcome.deleted > 0 && !aborted;
     } catch (error) {
       this.lastSweep = {
         revision: base.revision,

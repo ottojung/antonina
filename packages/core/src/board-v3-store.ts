@@ -1505,17 +1505,8 @@ export class ShardedBoardStore {
       await client.create(credential.grantToken, key, bytes);
       return ref;
     } catch (error) {
-      if (error instanceof GrantError && error.code === 'object_exists') {
-        const current = await this.requireJson<unknown>(credential, ref);
-        if (await shardRef(current.value) !== ref) {
-          throw new ShardedBoardStoreError(`Antonina shard collision at ${ref}`);
-        }
-        return ref;
-      }
-      if (error instanceof GrantError && error.transport) {
-        const current = await this.getJson<unknown>(credential, ref).catch(() => null);
-        if (current !== null && await shardRef(current.value) === ref) return ref;
-      }
+      const resolved = await this.resolveCreateRefusal(credential, ref, error);
+      if (resolved !== null) return resolved;
       // The namespace is full. A commit is the only thing that reclaims, so a
       // full namespace is a deadlock: every commit fails on a shard write and
       // the sweep that would make room runs only after a commit. Walking the
@@ -1528,11 +1519,46 @@ export class ShardedBoardStore {
           await client.create(credential.grantToken, key, bytes);
           return ref;
         } catch (retryError) {
+          // The retry is a create like any other: a rival writer may have
+          // landed this exact content-addressed shard after the refusal, and
+          // an unknown transport outcome still has to be resolved by reading
+          // the key back. Classifying it as a bare failure would turn a
+          // shard that is already durably correct into a failed commit.
+          const retryResolved = await this.resolveCreateRefusal(credential, ref, retryError);
+          if (retryResolved !== null) return retryResolved;
           throw this.grantFailure(retryError, 'create', ref);
         }
       }
       throw this.grantFailure(error, 'create', ref);
     }
+  }
+
+  /**
+   * Turns a refused create into a ref when the shard is already durably there,
+   * or null when the refusal is a real failure.
+   *
+   * `object_exists` is a confirmation only after the stored bytes re-derive to
+   * the same ref; otherwise it is a collision and fails loudly. A transport
+   * failure is an unknown outcome, not a refusal: reading the key back is not a
+   * replay, and an absent object leaves the original failure to the caller.
+   */
+  private async resolveCreateRefusal(
+    credential: BoardCredential,
+    ref: string,
+    error: unknown,
+  ): Promise<string | null> {
+    if (error instanceof GrantError && error.code === 'object_exists') {
+      const current = await this.requireJson<unknown>(credential, ref);
+      if (await shardRef(current.value) !== ref) {
+        throw new ShardedBoardStoreError(`Antonina shard collision at ${ref}`);
+      }
+      return ref;
+    }
+    if (error instanceof GrantError && error.transport) {
+      const current = await this.getJson<unknown>(credential, ref).catch(() => null);
+      if (current !== null && await shardRef(current.value) === ref) return ref;
+    }
+    return null;
   }
 
   /** One grant refusal, classified as a store error without inventing a success. */

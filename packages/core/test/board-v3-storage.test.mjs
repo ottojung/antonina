@@ -779,6 +779,83 @@ test('a quota reclaim never runs against a base a concurrent commit replaced', a
   assert.equal(error?.code, 'grant_quota_exceeded');
 });
 
+test('a post-commit sweep never reclaims against a generation the pointer already replaced', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 2, 1000);
+  const liveMeta = async () => resolve(server, credential, server.objects.get('board-v2').value.metaRef);
+  const originalQueue = (await liveMeta()).queueRef;
+
+  // Q0 -> Q1, then two issue edits. Q0 is now superseded by a generation
+  // outside the retention window, and no later generation has re-introduced it.
+  await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: [2, 1] } });
+  await board.appendFast(credential, {
+    kind: 'issue.edit', payload: { number: 1, title: 'Issue 1', body: 'edited once' },
+  });
+  await board.appendFast(credential, {
+    kind: 'issue.edit', payload: { number: 1, title: 'Issue 1', body: 'edited twice' },
+  });
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  // The concurrent store refuses deletes so its own sweep cannot cut the
+  // retention chain before the outer sweep walks it.
+  let refuseDeletes = false;
+  const fetchWithPolicy = async (url, init) => {
+    const body = init?.body;
+    if (refuseDeletes && body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete') {
+        return new Response(
+          encodeGrantFrame({ v: 1, ok: false, error: 'grant_operation_forbidden' }),
+          { status: 200 },
+        );
+      }
+    }
+    return server.fetch(url, init);
+  };
+  const concurrent = makeStore(server, clock, fetchWithPolicy);
+
+  // Arm on the outer commit's pointer CAS, then re-introduce Q0 on the first
+  // read the sweep makes -- between the commit and the walk over the chain.
+  let armed = false;
+  let fired = false;
+  const hooked = makeStore(server, clock, async (url, init) => {
+    const body = init?.body;
+    if (body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'modify') armed = true;
+      else if (armed && !fired && header.op === 'get') {
+        fired = true;
+        refuseDeletes = true;
+        try {
+          await concurrent.board.appendFast(credential, {
+            kind: 'queue.reorder', payload: { numbers: [1, 2] },
+          });
+        } finally {
+          refuseDeletes = false;
+        }
+      }
+    }
+    return server.fetch(url, init);
+  });
+
+  await hooked.board.appendFast(credential, {
+    kind: 'issue.edit',
+    payload: { number: 1, title: 'Issue 1', body: 'the commit that sweeps' },
+  });
+
+  assert.equal(fired, true, 'the concurrent commit must run before the sweep walks the chain');
+  assert.equal(
+    (await liveMeta()).queueRef,
+    originalQueue,
+    'the concurrent generation re-introduced the original queue ref',
+  );
+  assert.notEqual(
+    await resolve(server, credential, originalQueue),
+    null,
+    'the sweep must not delete a ref the live generation re-introduced',
+  );
+});
+
 test('a quota-refused write pins a shard a newer generation re-introduced', async () => {
   const server = fakeSkrynia();
   const { board, credential, clock } = await seed(server, 3, 1000);

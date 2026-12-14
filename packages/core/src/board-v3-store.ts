@@ -2405,13 +2405,25 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     // The depth floor, before the age rule gets a say: a generation this recent is
     // never a candidate however old its timestamp claims to be.
     for (let kept = 1; cursor !== null && kept < RETAINED_GENERATIONS; kept += 1) {
-      const meta = await this.readAncestorMeta(credential, cursor);
+      let meta: ShardedBoardMeta | null;
+      try {
+        meta = await this.readAncestorMeta(credential, cursor);
+      } catch {
+        return abort();
+      }
       if (meta === null) return { outcome, eligible: false, aborted: false };
       for (const ref of meta.introducedRefs) pinnedAgain.add(ref);
       cursor = meta.retainsMetaRef;
     }
     for (let depth = 0; cursor !== null && depth < RETAINED_GENERATION_WALK_LIMIT; depth += 1) {
-      const meta = await this.readAncestorMeta(credential, cursor);
+      let meta: ShardedBoardMeta | null;
+      try {
+        meta = await this.readAncestorMeta(credential, cursor);
+      } catch {
+        // A thrown read is an abort, not a completed walk: the pointer may have
+        // moved after the last check, so put back what this walk already deleted.
+        return abort();
+      }
       if (meta === null) break;
       if (this.outsideRetentionWindow(meta)) {
         eligible = true;

@@ -1828,3 +1828,64 @@ test('a quota reclaim that races a commit does not delete a re-introduced ref', 
     'a ref the concurrent generation re-pinned must not be deleted by the in-flight walk',
   );
 });
+
+test('a read failure during a pre-commit reclaim restores what it already deleted', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 1, 1000);
+  for (let index = 0; index < 4; index += 1) {
+    await board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: `revision ${index}` },
+    });
+  }
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  const deletedKeys = [];
+  const fetchImpl = async (url, init) => {
+    const body = init?.body;
+    let header = null;
+    if (body instanceof Uint8Array && body.length >= 32) {
+      try { header = decodeGrantFrame(body.subarray(32)).header; } catch { header = null; }
+    }
+    const response = await server.fetch(url, init);
+    if (header?.op === 'delete') {
+      deletedKeys.push(String(header.key).replace(/^antonina\//, ''));
+    }
+    return response;
+  };
+  const failing = makeStore(server, clock, fetchImpl);
+  // Fail the second ancestor read: by then the walk has deleted the first
+  // eligible generation, which is the state a transport failure can leave.
+  const sharded = failing.board.sharded;
+  const originalRead = sharded.readAncestorMeta.bind(sharded);
+  let reads = 0;
+  sharded.readAncestorMeta = async (credentialValue, ref) => {
+    reads += 1;
+    if (reads >= 2) throw new Error('injected read failure');
+    return originalRead(credentialValue, ref);
+  };
+  let refused = 0;
+  server.beforeCreate = () => {
+    if (refused > 0) return null;
+    refused += 1;
+    return 'grant_quota_exceeded';
+  };
+  try {
+    await failing.board.appendFast(credential, {
+      kind: 'issue.edit',
+      payload: { number: 1, title: 'Issue 1', body: 'after the quota refusal' },
+    });
+  } catch {
+    // The write fails either way; the property under test is restoration.
+  }
+  server.beforeCreate = null;
+
+  assert.equal(reads, 2, 'the injected read failure must have fired mid-walk');
+  assert.ok(deletedKeys.length > 0, 'the walk must have deleted something before failing');
+  const notRestored = deletedKeys.filter((key) => !server.objects.has(key));
+  assert.deepEqual(
+    notRestored,
+    [],
+    `objects deleted before the read failure were not restored: ${notRestored.join(', ')}`,
+  );
+});

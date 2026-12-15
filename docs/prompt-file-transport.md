@@ -27,6 +27,16 @@ section documents the optional per-model `variant` field alongside `model`
 and `comment`, so an operator reordering the list does not mistake a variant
 for part of the canonical model ID.
 
+`host-integration/antonina-scheduler-launch` is the same kind of **draft host
+glue, not product code** (Python, installed outside this repository): it composes
+the issue body, delegated task and newest handoff excerpt and hands that whole
+string to `agent run --prompt-stdin`, so the composing process never places it in
+argv either. `host-integration/antonina-scheduler-launch.test.mjs` drives the real
+script with stub host commands and a composed prompt over 128 KiB, asserts the
+prompt reaches stdin only, keeps a single-argv E2BIG control, and checks the
+failed-run release path. It needs `python3` and is not in the root chain, so run
+it directly: `node --test host-integration/antonina-scheduler-launch.test.mjs`.
+
 Coverage: `packages/cli/test/agent-prompt-file.test.mjs`,
 `packages/cli/test/scheduler-prompt-file.integration.test.mjs` (240 KiB model
 comment + 120 open issues, E2BIG control, private file deletion),

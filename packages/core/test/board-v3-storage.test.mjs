@@ -1889,3 +1889,91 @@ test('a read failure during a pre-commit reclaim restores what it already delete
     `objects deleted before the read failure were not restored: ${notRestored.join(', ')}`,
   );
 });
+
+// The pointer checks bracket every delete batch, but the walk returns after
+// the last one. A rival that wrote a re-introduced shard before that check and
+// commits after it is invisible to the pin set and to the check alike. This
+// orchestration holds the rival's pointer CAS open across the whole walk, so
+// the check necessarily sees the old pointer, and releases it only after the
+// reclaim has finished.
+test('a quota reclaim does not delete a ref a rival commit lands after its last pointer check', async () => {
+  const server = fakeSkrynia();
+  const { board, credential, clock } = await seed(server, 3, 1000);
+  const liveMeta = async () => resolve(server, credential, server.objects.get('board-v2').value.metaRef);
+  const originalQueue = (await liveMeta()).queueRef;
+  for (const order of [[2, 1, 3], [2, 3, 1], [3, 2, 1]]) {
+    await board.appendFast(credential, { kind: 'queue.reorder', payload: { numbers: order } });
+  }
+  clock.advance(RETENTION_WINDOW_MS + MINUTE_MS);
+
+  const targetKey = 'antonina/board-v3-'
+    + base64UrlEncode(await sha256(new TextEncoder().encode(credential.addressSecret + ':' + originalQueue)));
+
+  let releaseCas;
+  const casGate = new Promise((resolveGate) => { releaseCas = resolveGate; });
+  let casReachedResolve;
+  const casReached = new Promise((resolveReached) => { casReachedResolve = resolveReached; });
+
+  const concurrent = makeStore(server, clock, async (url, init) => {
+    const body = init?.body;
+    if (body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'modify' && header.key === 'antonina/board-v2') {
+        casReachedResolve();
+        await casGate;
+      }
+    }
+    return server.fetch(url, init);
+  });
+
+  let rivalStarted = false;
+  let rivalPromise = null;
+  let released = false;
+  const racing = makeStore(server, clock, async (url, init) => {
+    const body = init?.body;
+    if (body instanceof Uint8Array && body.length >= 32) {
+      const { header } = decodeGrantFrame(body.subarray(32));
+      if (header.op === 'delete' && header.key === targetKey && !rivalStarted) {
+        rivalStarted = true;
+        rivalPromise = concurrent.board.appendFast(credential, {
+          kind: 'queue.reorder', payload: { numbers: [1, 2, 3] },
+        });
+        await casReached;
+      } else if (header.op === 'create' && rivalStarted && !released) {
+        released = true;
+        releaseCas();
+        await rivalPromise;
+      }
+    }
+    return server.fetch(url, init);
+  });
+
+  let refused = 0;
+  server.beforeCreate = () => {
+    if (refused > 0) return null;
+    refused += 1;
+    return 'grant_quota_exceeded';
+  };
+  let appendError = null;
+  try {
+    await racing.board.appendFast(credential, {
+      kind: 'issue.comment', payload: { number: 1, author: 'tester', body: 'during the walk' },
+    });
+  } catch (error) {
+    appendError = error;
+  }
+  server.beforeCreate = null;
+  if (!released) releaseCas();
+  if (rivalPromise) await rivalPromise.catch(() => {});
+
+  assert.equal(rivalStarted, true, 'the rival commit must have run during the reclaim walk');
+  // The outer attempt may lose the CAS or find the board it reads restored;
+  // either is fine. What is not fine is a live generation pinning a deleted ref.
+  assert.ok(appendError === null || appendError instanceof Error);
+  assert.equal((await liveMeta()).queueRef, originalQueue, 'the rival generation re-pins the original queue');
+  assert.notEqual(
+    await resolve(server, credential, originalQueue),
+    null,
+    'a ref the rival generation re-pinned must not be deleted by the in-flight reclaim',
+  );
+});

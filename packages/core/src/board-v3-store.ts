@@ -1359,6 +1359,18 @@ export class ShardedBoardStore {
    * repeat the same walk for every remaining write.
    */
   private reclaimedForWrite = false;
+  /**
+   * What a pre-commit reclamation deleted and can still put back.
+   *
+   * The walk checks the pointer around every delete batch, but it returns
+   * after the last check: a rival that wrote a re-introduced shard before that
+   * check and commits after it is invisible to the pin set and to the check
+   * alike. The attempt that reclaimed learns about that commit from its own
+   * lost pointer CAS (or from the read that fails on the missing shard), and
+   * restoring here is what keeps the rival generation whole. It is empty on
+   * the success path, where the CAS proves no rival committed.
+   */
+  private pendingRestore: Array<{ ref: string; bytes: Uint8Array }> = [];
   private lastSweep: BoardSweepReport = {
     revision: null,
     skipped: false,
@@ -2360,7 +2372,12 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
   private async reclaimOutsideWindow(
     credential: BoardCredential,
     committed: ShardedBoardMeta,
-  ): Promise<{ outcome: ReclaimOutcome; eligible: boolean; aborted: boolean }> {
+  ): Promise<{
+    outcome: ReclaimOutcome;
+    eligible: boolean;
+    aborted: boolean;
+    deleted: Array<{ ref: string; bytes: Uint8Array }>;
+  }> {
     const outcome: ReclaimOutcome = { deleted: 0, absent: 0, refused: 0, error: 0 };
     // Every object this walk deletes, with the exact bytes it read. A commit
     // that lands during the walk is invisible to the pin set below, so if the
@@ -2385,12 +2402,17 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       }
     };
     let eligible = false;
-    const abort = async (): Promise<{ outcome: ReclaimOutcome; eligible: boolean; aborted: boolean }> => {
+    const abort = async (): Promise<{
+      outcome: ReclaimOutcome;
+      eligible: boolean;
+      aborted: boolean;
+      deleted: Array<{ ref: string; bytes: Uint8Array }>;
+    }> => {
       const restored = await this.restoreDeleted(credential, deleted);
       outcome.deleted = Math.max(0, outcome.deleted - restored);
-      return { outcome, eligible, aborted: true };
+      return { outcome, eligible, aborted: true, deleted };
     };
-    if (!await pointerNamesCommitted()) return { outcome, eligible: false, aborted: true };
+    if (!await pointerNamesCommitted()) return { outcome, eligible: false, aborted: true, deleted };
     // What must survive whatever the recorded lists say: what this commit wrote,
     // everything the generation being swept against pins, and everything a
     // generation after a recorded one wrote again. The committed generation's
@@ -2411,7 +2433,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       } catch {
         return abort();
       }
-      if (meta === null) return { outcome, eligible: false, aborted: false };
+      if (meta === null) return { outcome, eligible: false, aborted: false, deleted };
       for (const ref of meta.introducedRefs) pinnedAgain.add(ref);
       cursor = meta.retainsMetaRef;
     }
@@ -2441,7 +2463,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       cursor = meta.retainsMetaRef;
     }
     if (!await pointerNamesCommitted()) return abort();
-    return { outcome, eligible, aborted: false };
+    return { outcome, eligible, aborted: false, deleted };
   }
 
   /**
@@ -2462,6 +2484,20 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       if (await this.restoreShard(credential, item.ref, item.bytes)) restored += 1;
     }
     return restored;
+  }
+
+  /**
+   * Restores and forgets the objects a pre-commit reclaim deleted.
+   *
+   * Best effort by construction: `restoreDeleted` verifies each object and
+   * never throws, and an object a rival already put back is a success. Called
+   * at the top of a retry and on the way out of a failed append.
+   */
+  private async restorePending(credential: BoardCredential): Promise<void> {
+    if (this.pendingRestore.length === 0) return;
+    const pending = this.pendingRestore;
+    this.pendingRestore = [];
+    await this.restoreDeleted(credential, pending);
   }
 
   /** Re-creates one deleted shard under its ref, verifying any existing object. */
@@ -2515,7 +2551,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         || pointerStored.value.revision !== base.revision
         || pointerStored.value.head !== base.head) return false;
     try {
-      const { outcome, aborted } = await this.reclaimOutsideWindow(credential, base);
+      const { outcome, aborted, deleted } = await this.reclaimOutsideWindow(credential, base);
       this.lastSweep = {
         revision: base.revision,
         skipped: false,
@@ -2528,6 +2564,10 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       };
       // A walk aborted because a commit landed may have restored what it
       // deleted; retrying the write then would only race that commit again.
+      // A completed walk's deletions stay restorable until this attempt
+      // commits: a rival that lands after the last pointer check is seen only
+      // by the lost CAS (or the read that fails on the missing shard).
+      if (outcome.deleted > 0 && !aborted) this.pendingRestore = deleted;
       return outcome.deleted > 0 && !aborted;
     } catch (error) {
       this.lastSweep = {
@@ -3390,7 +3430,26 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       throw new ShardedBoardStoreError('Antonina uses one shared board key; delegated authorities are disabled');
     }
 
+    try {
+      return await this.appendAttempts(credential, request, compact);
+    } catch (error) {
+      // A failed attempt may have reclaimed a generation a rival commit then
+      // re-pinned. Put back what is still restorable before surfacing the
+      // failure: the append is over, but the board must not be.
+      await this.restorePending(credential);
+      throw error;
+    }
+  }
+
+  private async appendAttempts(
+    credential: BoardCredential,
+    request: AppendOperationRequest,
+    compact: boolean,
+  ): Promise<StoredSignedBoard> {
     for (let attempt = 0; attempt < this.maxAttempts; attempt += 1) {
+      // A lost attempt reclaimed generations that the rival commit which won
+      // the pointer now pins. Restore them against that base before reading it.
+      await this.restorePending(credential);
       // Reset per attempt: refs written by a lost CAS belong to a generation
       // that was never committed and say nothing about this one.
       this.writtenRefs = new Set<string>();
@@ -3717,6 +3776,9 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         // publish.
         continue;
       }
+      // The CAS succeeded, so no rival generation exists that could pin what
+      // the pre-commit reclaim deleted: those objects are unreferenced.
+      this.pendingRestore = [];
       await this.sweepAfterCommit(credential, meta);
       this.commitBase = null;
       this.reclaimedForWrite = false;

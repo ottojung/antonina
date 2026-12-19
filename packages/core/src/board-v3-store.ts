@@ -362,6 +362,22 @@ export interface ShardedBoardMeta {
    * sweep that measured it, so it lags by exactly one commit.
    */
   unreclaimableShards: number;
+  /**
+   * How many sealed feed pages automatic eviction has removed from the front of
+   * the feed. `feedPageRefs[0]` is therefore absolute feed page
+   * `feedPageBase + 1`; the tail page's position is still derived from
+   * `feedCount`, which keeps counting every entry ever appended.
+   */
+  feedPageBase: number;
+  /**
+   * What automatic eviction has permanently removed to make room for new
+   * entries, as counts only. Nothing evicted is kept anywhere: these numbers are
+   * the whole record, so a reader can say "N old entries were deleted" and
+   * nothing more. See `evictForSpace`.
+   */
+  evictedIssues: number;
+  evictedFeedEntries: number;
+  lastEvictionAt: string | null;
 }
 
 
@@ -578,6 +594,18 @@ export interface BoardOverview {
   deleted: boolean;
   queue: string[];
   issues: IssueListSummary[];
+  /**
+   * What automatic eviction has permanently deleted, as counts only. The store
+   * always reports it; it is optional only so an overview built by hand (a web
+   * test fixture, say) need not invent one.
+   */
+  evicted?: BoardEvictionSummary;
+}
+
+export interface BoardEvictionSummary {
+  issues: number;
+  feedEntries: number;
+  lastAt: string | null;
 }
 
 interface QueueSnapshot {
@@ -646,6 +674,45 @@ interface StateBundle {
   directoryPages: Map<number, DirectoryPage>;
 }
 
+/**
+ * How many eviction steps one append may take before giving up. Each step frees
+ * at least one issue or one fifty-entry feed page, so this only bounds a write
+ * far larger than anything the board stores.
+ */
+const MAX_EVICTION_ROUNDS = 64;
+
+/** What an eviction commit is removing, so it records none of it as superseded. */
+interface IssueEviction {
+  snapshotRef: string;
+  removedRefs: Set<string>;
+}
+
+function isQuotaRefusal(error: unknown): boolean {
+  return error instanceof ShardedBoardStoreError && error.code === 'grant_quota_exceeded';
+}
+
+/**
+ * The oldest closed issue whose whole history predates the oldest feed entry
+ * still stored, or null. Its latest moment is the newest of creation, last
+ * update, closing and last comment: every feed entry about an issue is written
+ * by a mutation that moves at least one of these.
+ */
+function evictableIssue(bundle: StateBundle, oldestFeedAt: string | null): string | null {
+  let chosen: { number: string; closedAt: string } | null = null;
+  for (const issue of bundle.state.board.issues) {
+    if (issue.state !== 'closed') continue;
+    const closedAt = bundle.closedAt.get(issue.number) ?? null;
+    if (closedAt === null) continue;
+    const latest = [issue.createdAt, issue.updatedAt, closedAt, bundle.lastActivity.get(issue.number) ?? null]
+      .filter((value): value is string => typeof value === 'string')
+      .sort()
+      .at(-1)!;
+    if (oldestFeedAt !== null && !(latest < oldestFeedAt)) continue;
+    if (chosen === null || closedAt < chosen.closedAt) chosen = { number: issue.number, closedAt };
+  }
+  return chosen?.number ?? null;
+}
+
 export class ShardedBoardStoreError extends Error {
   readonly status: number | null;
   readonly method: string | null;
@@ -657,6 +724,13 @@ export class ShardedBoardStoreError extends Error {
     this.status = options.status ?? null;
     this.method = options.method ?? null;
     this.code = options.code ?? null;
+  }
+}
+
+/** An eviction found its chosen issue changed under it; nothing was committed. */
+class EvictionStaleError extends Error {
+  constructor() {
+    super('Antonina eviction candidate changed before it was evicted');
   }
 }
 
@@ -679,6 +753,15 @@ function requireSafeCount(value: unknown, name: string): number {
     throw new ShardedBoardStoreError(`Antonina v3 ${name} is malformed`);
   }
   return value as number;
+}
+
+/**
+ * A counter a meta written before it existed does not carry. Absent reads as
+ * zero, because such a meta never evicted anything; present but malformed is
+ * still refused.
+ */
+function optionalSafeCount(value: unknown, name: string): number {
+  return value === undefined ? 0 : requireSafeCount(value, name);
 }
 
 function requireText(value: unknown, name: string): string {
@@ -825,6 +908,12 @@ function parseMeta(value: unknown): ShardedBoardMeta {
       && value.unreclaimableShards >= 0
       ? value.unreclaimableShards
       : 0,
+    // Absent on a meta written before automatic eviction existed: nothing was
+    // ever evicted, so the feed starts at page one and every count is zero.
+    feedPageBase: optionalSafeCount(value.feedPageBase, 'feed page base'),
+    evictedIssues: optionalSafeCount(value.evictedIssues, 'evicted issue count'),
+    evictedFeedEntries: optionalSafeCount(value.evictedFeedEntries, 'evicted feed entry count'),
+    lastEvictionAt: optionalTimestamp(value.lastEvictionAt, 'last eviction time') ?? null,
   };
 }
 
@@ -2222,9 +2311,16 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     }
     const refs = [...meta.feedPageRefs];
     const pageNumber = Math.floor(meta.feedCount / V3_FEED_PAGE_SIZE) + 1;
+    // Evicted pages are gone from the front of `refs`, so the tail is found
+    // relative to them. Only sealed pages are ever evicted, so the tail is
+    // always still present.
+    const index = pageNumber - 1 - meta.feedPageBase;
+    if (index < 0 || index > refs.length) {
+      throw new ShardedBoardStoreError('Antonina feed page base does not match its feed count');
+    }
     let entries: StoredFeedEntry[] = [];
     if (meta.feedCount % V3_FEED_PAGE_SIZE !== 0) {
-      const previousRef = refs[pageNumber - 1];
+      const previousRef = refs[index];
       if (previousRef === undefined) throw new ShardedBoardStoreError('Antonina feed page reference is missing');
       const previous = await this.requireJson<unknown>(credential, previousRef);
       if (!isRecord(previous.value) || !Array.isArray(previous.value.entries)) {
@@ -2243,8 +2339,8 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     // `refs` and never written again, so feed storage is O(entries) rather than
     // O(entries^2).
     const ref = await this.writeShard(credential, page);
-    const superseded = refs[pageNumber - 1] === undefined ? [] : [refs[pageNumber - 1]!];
-    refs[pageNumber - 1] = ref;
+    const superseded = refs[index] === undefined ? [] : [refs[index]!];
+    refs[index] = ref;
     return { refs, count: meta.feedCount + 1, superseded };
   }
 
@@ -2703,6 +2799,10 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       supersededRefs: [],
       introducedRefs: [],
       unreclaimableShards: 0,
+      feedPageBase: 0,
+      evictedIssues: 0,
+      evictedFeedEntries: 0,
+      lastEvictionAt: null,
     };
     const metaRef = await this.writeMeta(credential, meta);
     const pointer: ShardedBoardPointer = {
@@ -3070,6 +3170,10 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       supersededRefs: [],
       introducedRefs: [],
       unreclaimableShards: 0,
+      feedPageBase: 0,
+      evictedIssues: 0,
+      evictedFeedEntries: 0,
+      lastEvictionAt: null,
     };
     const metaRef = await this.writeMeta(credential, meta);
     return {
@@ -3384,6 +3488,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     credentialValue: BoardCredential,
     request: AppendOperationRequest,
     compact: boolean,
+    eviction?: IssueEviction,
   ): Promise<StoredSignedBoard> {
     const credential = await verifyBoardCredential(credentialValue);
     if (request.kind === 'authority.delegate' || request.kind === 'authority.revoke') {
@@ -3450,6 +3555,7 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         const located = await this.findDirectoryEntry(credential, bundle.meta, beforeIssueNumber);
         if (located !== null) bundle.directoryPages.set(located.page, located.directory);
         const entry = located?.entry;
+        if (eviction !== undefined && entry === undefined) throw new EvictionStaleError();
         if (request.kind !== 'issue.create' && entry !== undefined) {
           const detail = await this.readIssueSnapshot(
             credential,
@@ -3459,6 +3565,11 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
           );
           if (detail.issue === null) {
             throw new ShardedBoardStoreError(`Operation references deleted issue ${beforeIssueNumber}`);
+          }
+          if (eviction !== undefined && entry.ref !== eviction.snapshotRef) {
+            // Someone changed the issue after it was chosen. It may no longer be
+            // old, or closed, so nothing about it may be deleted on that choice.
+            throw new EvictionStaleError();
           }
           bundle.issueSnapshots.set(beforeIssueNumber, detail.snapshot);
           const index = bundle.state.board.issues.findIndex(
@@ -3646,7 +3757,9 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
       const openPageRefs = open.refs;
       const closedPageRefs = closed.refs;
 
-      const feedEntry = feedEntryForMutation(
+      // An eviction leaves no trace in the feed: an `issue-deleted` entry would
+      // keep the title of the very issue being removed.
+      const feedEntry = eviction !== undefined ? null : feedEntryForMutation(
         request.kind,
         payload,
         beforeIssue,
@@ -3685,7 +3798,11 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         retainsMetaRef: pointer.metaRef,
         // The refs this generation replaced, recorded so the next writer can
         // reclaim them one generation later, once no reachable meta pins them.
-        supersededRefs: superseded,
+        // An eviction deletes what it removes directly, so those refs are not
+        // left for the sweep to find already gone.
+        supersededRefs: eviction === undefined
+          ? superseded
+          : superseded.filter((ref) => !eviction.removedRefs.has(ref)),
         // Every ref this generation wrote, so a later sweep walking back over it
         // can tell which refs a newer generation has put back.
         introducedRefs: [...this.writtenRefs].sort(),
@@ -3694,6 +3811,10 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         // it. One commit of lag is deliberate: this meta is written before the
         // sweep that would amend it.
         unreclaimableShards: bundle.meta.unreclaimableShards + this.lastSweep.retained,
+        feedPageBase: bundle.meta.feedPageBase,
+        evictedIssues: bundle.meta.evictedIssues + (eviction === undefined ? 0 : 1),
+        evictedFeedEntries: bundle.meta.evictedFeedEntries,
+        lastEvictionAt: eviction === undefined ? bundle.meta.lastEvictionAt : timestamp,
         };
       const metaRef = await this.writeMeta(credential, meta);
       const nextPointer: ShardedBoardPointer = {
@@ -3799,14 +3920,215 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
     credentialValue: BoardCredential,
     request: AppendOperationRequest,
   ): Promise<StoredSignedBoard> {
-    return this.appendInternal(credentialValue, request, false);
+    return this.appendMakingRoom(credentialValue, request, false);
   }
 
   async appendFast(
     credentialValue: BoardCredential,
     request: AppendOperationRequest,
   ): Promise<StoredSignedBoard> {
-    return this.appendInternal(credentialValue, request, true);
+    return this.appendMakingRoom(credentialValue, request, true);
+  }
+
+  /**
+   * One append, evicting old entries while the grant reports the board's space
+   * is used up.
+   *
+   * The ordinary reclamation of superseded generations runs first, inside the
+   * write that was refused (`reclaimForWrite`). Only when that cannot free
+   * enough does a `grant_quota_exceeded` refusal reach this loop, and then the
+   * oldest entries are deleted for good, one step at a time, until the write
+   * fits or nothing old is left to delete. In the last case the original
+   * refusal surfaces unchanged.
+   */
+  private async appendMakingRoom(
+    credentialValue: BoardCredential,
+    request: AppendOperationRequest,
+    compact: boolean,
+  ): Promise<StoredSignedBoard> {
+    for (let round = 0; ; round += 1) {
+      try {
+        return await this.appendInternal(credentialValue, request, compact);
+      } catch (error) {
+        if (!isQuotaRefusal(error) || round >= MAX_EVICTION_ROUNDS) throw error;
+        const credential = await verifyBoardCredential(credentialValue);
+        if (!await this.evictForSpace(credential)) throw error;
+      }
+    }
+  }
+
+  /**
+   * Permanently deletes the board's oldest entries to make room, one step.
+   *
+   * Lemko's rule (2026-12-19): when the board runs out of space it deletes old
+   * entries automatically, irrecoverably, with at most a count of what went --
+   * no archive, no stored copy. So a step deletes the objects themselves and
+   * records only counts in the meta.
+   *
+   * What is old, oldest first:
+   *
+   *  - A closed issue whose whole history is older than everything left in the
+   *    feed. It goes with its snapshot and every comment page. Requiring its
+   *    feed history to be gone first is what makes the deletion complete: a
+   *    feed entry carries the issue's title and comment text, so an issue
+   *    deleted while the feed still held its entries would survive there.
+   *  - Otherwise, the oldest sealed feed page (fifty entries). The tail page is
+   *    never evicted, so the feed always keeps its newest entries.
+   *
+   * Open issues are never evicted. A board whose space is all open issues and
+   * the feed's tail page stays full, and the write fails with the grant's own
+   * refusal.
+   *
+   * The victim's objects are deleted before the eviction commits, because a
+   * full namespace has no room for the eviction's own small writes until
+   * something is freed. Their bytes are held in memory only so that a failed
+   * eviction commit can put the live board back exactly as it was; they are
+   * never written anywhere else. A reader of the generation being replaced can
+   * see a removed object vanish a moment early, which is the price of not
+   * deadlocking a full board.
+   *
+   * Returns whether the append should be tried again: true after a committed
+   * step, or after a step abandoned because a concurrent writer moved the board.
+   */
+  private async evictForSpace(credential: BoardCredential): Promise<boolean> {
+    const pointerStored = await this.readPointer();
+    if (pointerStored === null) return false;
+    this.requireCurrentPointer(pointerStored);
+    const bundle = await this.readMutationBundle(credential, pointerStored.value);
+    if (bundle.state.deleted) return false;
+    const oldestFeedAt = await this.oldestFeedEntryAt(credential, bundle.meta);
+    const issue = evictableIssue(bundle, oldestFeedAt);
+    if (issue !== null) {
+      const evicted = await this.evictIssue(credential, bundle, issue);
+      if (evicted !== 'quota') return true;
+    }
+    return this.evictFeedPage(credential, pointerStored, bundle.meta);
+  }
+
+  /** The time of the oldest entry the feed still holds, or null for an empty feed. */
+  private async oldestFeedEntryAt(
+    credential: BoardCredential,
+    meta: ShardedBoardMeta,
+  ): Promise<string | null> {
+    const ref = meta.feedPageRefs[0];
+    if (ref === undefined) return null;
+    const stored = await this.requireJson<unknown>(credential, ref);
+    if (!isRecord(stored.value) || !Array.isArray(stored.value.entries)) {
+      throw new ShardedBoardStoreError('Antonina feed page is malformed');
+    }
+    const times = (stored.value.entries as StoredFeedEntry[]).map((entry) => entry.at).sort();
+    return times[0] ?? null;
+  }
+
+  /**
+   * Evicts one closed issue: comment pages first, to free room, then a commit
+   * that removes it from the directory and list pages, then its snapshot.
+   */
+  private async evictIssue(
+    credential: BoardCredential,
+    bundle: StateBundle,
+    number: string,
+  ): Promise<'committed' | 'stale' | 'quota'> {
+    const located = await this.findDirectoryEntry(credential, bundle.meta, number);
+    if (located === null) return 'stale';
+    const detail = await this.readIssueSnapshot(credential, bundle.meta, located.entry.ref, false);
+    const commentRefs = [...new Set(detail.snapshot.commentRefs)];
+    const removed: Array<{ ref: string; bytes: Uint8Array }> = [];
+    const remember = (ref: string, bytes: Uint8Array): void => { removed.push({ ref, bytes }); };
+    for (const ref of commentRefs) await this.deleteShard(credential, ref, remember);
+    const eviction: IssueEviction = {
+      snapshotRef: located.entry.ref,
+      removedRefs: new Set([located.entry.ref, ...commentRefs]),
+    };
+    try {
+      await this.appendInternal(credential, { kind: 'issue.delete', payload: { number } }, true, eviction);
+    } catch (error) {
+      // Nothing committed, so the live board still names these pages.
+      await this.restoreDeleted(credential, removed);
+      if (error instanceof EvictionStaleError) return 'stale';
+      if (isQuotaRefusal(error)) return 'quota';
+      throw error;
+    }
+    // The committed generation no longer names the snapshot; nothing is left
+    // to keep it for.
+    await this.deleteShard(credential, located.entry.ref);
+    return 'committed';
+  }
+
+  /** Evicts the oldest sealed feed page and commits a generation without it. */
+  private async evictFeedPage(
+    credential: BoardCredential,
+    pointerStored: JsonObject<ShardedBoardPointer>,
+    meta: ShardedBoardMeta,
+  ): Promise<boolean> {
+    if (meta.feedPageRefs.length < 2) return false;
+    const pageRef = meta.feedPageRefs[0]!;
+    const stored = await this.requireJson<unknown>(credential, pageRef);
+    if (!isRecord(stored.value) || !Array.isArray(stored.value.entries)) {
+      throw new ShardedBoardStoreError('Antonina feed page is malformed');
+    }
+    const entryCount = stored.value.entries.length;
+    const removed: Array<{ ref: string; bytes: Uint8Array }> = [];
+    const outcome = await this.deleteShard(credential, pageRef, (ref, bytes) => {
+      removed.push({ ref, bytes });
+    });
+    if (outcome !== 'deleted' && outcome !== 'absent') return false;
+
+    const pointer = pointerStored.value;
+    const timestamp = canonicalTimestampAtOrAfter(this.now().toISOString(), meta.updatedAt);
+    const revision = pointer.revision + 1;
+    const head = await sha256Id('sha256', canonicalBytes({
+      boardId: pointer.boardId,
+      previous: pointer.head,
+      revision,
+      timestamp,
+      nonce: this.newId(),
+      kind: 'board.evict-feed-page',
+      payload: { page: meta.feedPageBase + 1 },
+    }));
+    const next: ShardedBoardMeta = {
+      ...meta,
+      head,
+      revision,
+      updatedAt: timestamp,
+      feedPageRefs: meta.feedPageRefs.slice(1),
+      feedPageBase: meta.feedPageBase + 1,
+      evictedFeedEntries: meta.evictedFeedEntries + entryCount,
+      lastEvictionAt: timestamp,
+      retainsMetaRef: pointer.metaRef,
+      // The page is already deleted, and nothing else changed.
+      supersededRefs: [],
+      introducedRefs: [],
+    };
+    this.writtenRefs = new Set<string>();
+    this.commitBase = meta;
+    this.reclaimedForWrite = false;
+    let committed = false;
+    try {
+      const metaRef = await this.writeMeta(credential, next);
+      committed = await this.commitPointer(credential, pointerStored.etag, {
+        schemaVersion: 3,
+        format: POINTER_FORMAT,
+        boardId: pointer.boardId,
+        rootKeyId: pointer.rootKeyId,
+        head,
+        revision,
+        metaRef,
+      });
+    } catch (error) {
+      await this.restoreDeleted(credential, removed);
+      this.commitBase = null;
+      if (isQuotaRefusal(error)) return false;
+      throw error;
+    }
+    this.commitBase = null;
+    if (!committed) {
+      // A concurrent writer moved the board; it still names the page.
+      await this.restoreDeleted(credential, removed);
+      return true;
+    }
+    await this.sweepAfterCommit(credential, next);
+    return true;
   }
 
   private async requirePointerForCredential(
@@ -4075,7 +4397,11 @@ const pages = await Promise.all(snapshot.commentRefs.map(async (_commentRef, ind
         ...openPages.flatMap((page) => page.entries),
         ...closedPages.flatMap((page) => page.entries),
       ],
-
+      evicted: {
+        issues: meta.evictedIssues,
+        feedEntries: meta.evictedFeedEntries,
+        lastAt: meta.lastEvictionAt,
+      },
     };
   }
 

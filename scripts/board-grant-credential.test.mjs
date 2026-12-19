@@ -20,6 +20,7 @@ const script = new URL('./board-grant-credential.mjs', import.meta.url).pathname
 const PROGRAM = 'cd'.repeat(32);
 const OPERATOR_TOKEN = 'operator-token-value';
 const BOARD_TOKEN = 'issued-board-token-value';
+const ROOT_ISSUER = 'root-issuer-token-value';
 
 function reply(response, header, body = new Uint8Array()) {
   response.writeHead(200);
@@ -45,6 +46,12 @@ async function fakeGrant(board, calls) {
           operations: header.operations, maxBytes: header.maxBytes, maxObjects: header.maxObjects } });
       }
       if (header.op === 'issueToken') {
+        if (header.id === 'root-1' && header.token === ROOT_ISSUER) {
+          return reply(response, { ok: true, result: { grantId: 'root-1', userId: 'r1', userToken: OPERATOR_TOKEN } });
+        }
+        if (header.id !== 'grant-7' || header.token !== 'issuer-7') {
+          return reply(response, { ok: false, error: 'invalid_grant_issuer_token' });
+        }
         return reply(response, { ok: true, result: { grantId: 'grant-7', userId: 'u1', userToken: BOARD_TOKEN } });
       }
       if (header.op === 'inspect') {
@@ -148,6 +155,34 @@ test('refuses a token file that others can read', async () => {
       '--program-id', PROGRAM, '--out', join(dir, 'new.json'), '--endpoint', 'http://127.0.0.1:9/']),
     /group- or world-accessible/);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a root credential file issues the delegating token itself', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'antonina-grant-credential-'));
+  const calls = [];
+  const old = await oldCredential();
+  const { server, endpoint } = await fakeGrant({ boardId: old.boardId, rootKeyId: old.rootKeyId }, calls);
+  try {
+    writeFileSync(join(dir, 'root'), `root-1\n${ROOT_ISSUER}\n`, { mode: 0o600 });
+    writeFileSync(join(dir, 'old.json'), JSON.stringify(old), { mode: 0o600 });
+    const out = join(dir, 'new.json');
+    const { stdout } = await run(process.execPath, [script,
+      '--root-credential-file', join(dir, 'root'), '--credential', join(dir, 'old.json'),
+      '--program-id', PROGRAM, '--out', out, '--endpoint', endpoint]);
+    assert.doesNotMatch(stdout, new RegExp(`${ROOT_ISSUER}|${OPERATOR_TOKEN}|${BOARD_TOKEN}`));
+    const credential = await verifyBoardCredential(JSON.parse(readFileSync(out, 'utf8')));
+    assert.equal(credential.grantToken, BOARD_TOKEN);
+    assert.equal(calls.find((call) => call.op === 'delegate').token, OPERATOR_TOKEN,
+      'the root user token, not the issuer token, delegates');
+
+    await assert.rejects(run(process.execPath, [script,
+      '--root-credential-file', join(dir, 'root'), '--operator-token-file', join(dir, 'root'),
+      '--credential', join(dir, 'old.json'), '--program-id', PROGRAM, '--out', join(dir, 'other.json'),
+      '--endpoint', endpoint]), /exactly one of/);
+  } finally {
+    server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

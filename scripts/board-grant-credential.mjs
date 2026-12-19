@@ -11,7 +11,11 @@
 //
 //   node scripts/board-grant-credential.mjs \
 //     --operator-token-file FILE    grant user token allowed to delegate over
-//                                   antonina/* (mode 0600)
+//                                   antonina/* (mode 0600), or instead
+//     --root-credential-file FILE   the grant service's root credential file:
+//                                   two lines, root grant ID and root issuer
+//                                   token (mode 0600). The script issues a
+//                                   root user token from it and uses that.
 //     --credential FILE             the board's current credential, version 1
 //                                   or 2 (only its identity, key and address
 //                                   secret are reused)
@@ -54,8 +58,11 @@ function parseArgs(argv) {
     if (!name?.startsWith('--') || value === undefined) fail(`unexpected argument ${name ?? ''}`);
     options[name.slice(2)] = value;
   }
-  for (const required of ['operator-token-file', 'credential', 'program-id', 'out']) {
+  for (const required of ['credential', 'program-id', 'out']) {
     if (options[required] === undefined) fail(`--${required} is required`);
+  }
+  if ((options['operator-token-file'] === undefined) === (options['root-credential-file'] === undefined)) {
+    fail('give exactly one of --operator-token-file and --root-credential-file');
   }
   return options;
 }
@@ -99,6 +106,12 @@ function grantCaller(endpoint, programId) {
   };
 }
 
+async function rootUserToken(call, [rootId, issuerToken]) {
+  const issued = await call('issueToken', { token: issuerToken, id: rootId });
+  if (issued.error !== undefined) fail(`the root credential could not issue a user token (${issued.error})`);
+  return issued.result.userToken;
+}
+
 const options = parseArgs(process.argv.slice(2));
 const programId = options['program-id'].toLowerCase();
 if (!/^[0-9a-f]{64}$/.test(programId)) fail('--program-id must be 64 hexadecimal characters');
@@ -112,8 +125,19 @@ try {
   if (error?.code !== 'ENOENT') throw error;
 }
 
-const operatorToken = readPrivateFile(options['operator-token-file'], 'operator token file').trim();
-if (operatorToken.length === 0 || operatorToken.length > 4096) fail('operator token file must hold one token');
+// Read every private input before anything reaches the network.
+let givenOperatorToken = null;
+let rootLines = null;
+if (options['operator-token-file'] !== undefined) {
+  givenOperatorToken = readPrivateFile(options['operator-token-file'], 'operator token file').trim();
+  if (givenOperatorToken.length === 0 || givenOperatorToken.length > 4096) {
+    fail('operator token file must hold one token');
+  }
+} else {
+  rootLines = readPrivateFile(options['root-credential-file'], 'root credential file')
+    .split('\n').map((line) => line.trim()).filter((line) => line.length > 0);
+  if (rootLines.length !== 2) fail('root credential file must hold two lines: root grant ID and root issuer token');
+}
 let current;
 try {
   current = JSON.parse(readPrivateFile(options.credential, 'credential file'));
@@ -134,6 +158,12 @@ const pointerValue = JSON.parse(new TextDecoder().decode(pointer.body));
 if (pointerValue.boardId !== current.boardId || pointerValue.rootKeyId !== current.rootKeyId) {
   fail('the board in this program is not the board this credential names');
 }
+
+// The authority that delegates: the operator token as given, or a root user
+// token issued from the root credential file.
+const operatorToken = rootLines === null
+  ? givenOperatorToken
+  : await rootUserToken(call, rootLines);
 
 // 2. Delegate a grant over the board's objects only, with its space limit.
 const delegated = await call('delegate', {

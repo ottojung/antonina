@@ -1,4 +1,9 @@
 #!/bin/sh
+# Private durable state shared by this turn's own prompt file and the
+# delegated-task files it hands to the launcher.
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/antonina/scheduler-prompts"
+delegate_dir="$state_dir/delegate"
+
 snapshot="$("$HOME/.local/bin/antonina-scheduler-snapshot")" || {
   printf '%s\n' 'Antonina scheduler: live-agent snapshot failed; refusing to schedule with unknown ownership' >&2
   exit 1
@@ -14,7 +19,7 @@ PRIORITY-FIRST DISPATCH: CURRENT_SNAPSHOT.open_issues is already in the human-se
 EXECUTION AUTHORITY: You are accountable for determining whether this machine is an AUTHORIZED execution location before launching each workfront. Determine the local machine identity using hostname, then READ THE ENTIRE issue body AND newest substantive board comments, including founder directives and corrections of stale text. Interpret host placement constraints semantically, whatever wording, section, title, or comment contains them. A founder's current instruction to use another host makes this issue INELIGIBLE HERE; do not create an agent, lease, or claim for it. Never infer permission from an older title, an absent first-line directive, a local checkout, or a conveniently available worker. Distinguish binding execution-location authority from resource-based throttling: host authority MUST be honored; CPU/RAM/checkout location are not admission criteria. If conflicting or ambiguous host directives cannot be reconciled from authority and chronology, investigate via board context and refrain from dispatch on this host until resolved. Do not add a regex, host list, filename convention, or fixed project routing table. Any other host's orchestrator handles its own eligible work independently. For every proposed launch, decide host eligibility FIRST; then evaluate task topology.
 HOST-LOCAL WORK CLAIMS: CURRENT_SNAPSHOT.active_local_leases shows temporary work claims in private local files, never board comments. Local claims coordinate only this host; also inspect ACTUAL live agents and logical overlap before dispatch. Never assume local leases exclude work on other hosts. Consult the original issue descriptions and comments as plain text when determining logical conflicts, prerequisites and work instructions. Agents independently interpret those instructions and manage execution. No project- or machine-specific scheduling rules; never infer physical placement from claim metadata.
 
-Read candidate via antonina-scheduler-issue --issue ISSUE. For every topologically ready front, delegate directly: antonina-scheduler-launch --issue ISSUE --title 'Project #ISSUE: task' --summary SUMMARY --prompt PROMPT --json. Never inspect, select, reserve, verify, or reason about Git repositories, clones, branches, worktrees, paths, directories, or filesystem ownership. There is NO workspace preflight, registration, or provisioning requirement. The agent owns ALL repository and filesystem preparation and implementation. The launcher owns the fixed runtime bootstrap context required by Antonina; do not supply --cwd. The launcher rechecks open-issue status and live-agent ownership to prevent duplicate launches.
+Read candidate via antonina-scheduler-issue --issue ISSUE. For every topologically ready front, delegate directly: compose the delegated task, write it with your file-writing tool (never argv, a shell heredoc, or an environment variable) to a NEW file under $delegate_dir with mode 0600, then run antonina-scheduler-launch --issue ISSUE --title 'Project #ISSUE: task' --summary SUMMARY --prompt-file PROMPT_FILE --json, and remove PROMPT_FILE when the launch returns. The launcher validates that file (absolute path, regular file, current owner, no group/world access) and reads it inside the process, so delegated-task text never reaches argv. This turn removes $delegate_dir on every exit path, including timeout and cancellation. Never inspect, select, reserve, verify, or reason about Git repositories, clones, branches, worktrees, paths, directories, or filesystem ownership. There is NO workspace preflight, registration, or provisioning requirement. The agent owns ALL repository and filesystem preparation and implementation. The launcher owns the fixed runtime bootstrap context required by Antonina; do not supply --cwd. The launcher rechecks open-issue status and live-agent ownership to prevent duplicate launches.
 
 The scheduler reasons about work topology AND binding human execution authority: independent work is not a scarce slot. Launch when the marginal speedup is positive, irrespective of current number of workers; prioritize the user-set queue. Infer issue-level dependencies, overlap, live ownership, and authorized execution locations from the full board context; never impose resource-driven limits.
 Do not invent project-specific restrictions; respect binding human execution authority for every issue.
@@ -30,7 +35,8 @@ $snapshot"
 # Durable transport: the WHOLE prompt -- full ordered model comments and the
 # complete issue frontier -- goes through a private file, never through argv.
 # The file lives in persistent private state and is removed on every exit path.
-state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/antonina/scheduler-prompts"
+# The delegate directory is the same kind of private one-shot transport for
+# delegated-task text the scheduler hands to antonina-scheduler-launch.
 mkdir -p -m 700 "$state_dir" || exit 1
 prompt_file="$(mktemp "$state_dir/turn.XXXXXXXX")" || exit 1
 chmod 600 "$prompt_file" || { rm -f "$prompt_file"; exit 1; }
@@ -42,18 +48,23 @@ cli="$HOME/.local/bin/antonina"
 cwd="$HOME/scheduler-src"
 agent_id=""
 cleanup() {
-  # Never leave a private prompt file behind, even on timeout or signal.
+  # Never leave a private prompt or delegated-task file behind, even on
+  # timeout or signal.
   rm -f "$prompt_file"
   # A timed-out coordinator must not outlive its supervised scheduling turn.
   if [ -n "$agent_id" ]; then
     "$cli" agent stop --id "$agent_id" >/dev/null 2>&1 || true
     "$cli" agent delete --id "$agent_id" >/dev/null 2>&1 || true
   fi
+  rm -rf "$delegate_dir"
 }
 # Register cleanup before any fallible step so a failed `agent new` cannot
 # strand the private prompt file.
 trap cleanup 0
 trap 'exit 143' TERM INT HUP
+
+# Created under the trap so every later failure or cancellation removes it.
+mkdir -p -m 700 "$delegate_dir" || exit 1
 
 agent_id="$("$cli" agent new --cwd "$cwd" --title "Antonina scheduler turn")" || exit 1
 

@@ -173,10 +173,14 @@ test('a cancelled scheduler turn removes the private prompt file', async () => {
   const exited = once(child, 'exit');
   try {
     const deadline = Date.now() + 10_000;
-    while (!(existsSync(readyFlag) && readdirSync(promptDir).length === 1)) {
+    const turnFiles = () => readdirSync(promptDir).filter((name) => name.startsWith('turn.'));
+    while (!(existsSync(readyFlag) && turnFiles().length === 1)) {
       if (Date.now() > deadline) throw new Error(`turn never reached blocked agent run; stderr: ${stderr}`);
       await new Promise((done) => setTimeout(done, 25));
     }
+    // The delegate directory is the scheduler's private transport for the
+    // delegated-task text it hands to antonina-scheduler-launch.
+    assert.ok(existsSync(join(promptDir, 'delegate')), 'delegate directory must exist during the turn');
     // GNU timeout places its command in a separate process group, so signal
     // the blocked backend by its recorded PID and signal the turn shell too.
     // The shell's TERM trap fires once its foreground command returns.
